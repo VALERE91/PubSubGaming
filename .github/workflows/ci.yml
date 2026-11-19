@@ -23,6 +23,17 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  # quinn-udp's Windows path (USO/URO via WSASendMsg) is only built here.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
   deny:
     runs-on: ubuntu-latest
     steps:
