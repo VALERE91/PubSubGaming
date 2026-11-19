@@ -2,7 +2,11 @@
 //!
 //! Frame layout: `[body len: varint][type: varint][fields...]`. Messages are split by direction
 //! ([`ClientMessage`] goes to the broker, [`ServerMessage`] comes from it), so a peer can never
-//! decode a message it is not supposed to receive.
+//! decode a message it is not supposed to receive. Every request after `Hello` carries a
+//! non-zero [`RequestId`] (right after the type), echoed by the matching response or error.
+
+use std::fmt;
+use std::num::NonZeroU32;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -12,14 +16,70 @@ use crate::{
     WorldPlacement, varint,
 };
 
-/// Broker error code. The code table is defined with the session state machine.
+/// Client-chosen request identifier, echoed in the response. Never zero: `0` on the wire
+/// means "no request" in [`ServerMessage::Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestId(pub NonZeroU32);
+
+/// Broker error code. Also used as the QUIC application close code for fatal errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ErrorCode(pub u32);
+
+impl ErrorCode {
+    /// Malformed or unexpected message. Fatal.
+    pub const PROTOCOL_VIOLATION: Self = Self(1);
+    /// `Hello` carried a different protocol version. Fatal.
+    pub const VERSION_MISMATCH: Self = Self(2);
+    /// The token does not grant the claimed role. Fatal.
+    pub const AUTH_FAILED: Self = Self(3);
+    /// The sender's role may not make this request.
+    pub const NOT_PERMITTED: Self = Self(4);
+    /// No topic with this alias.
+    pub const UNKNOWN_TOPIC: Self = Self(5);
+    /// No client with this id.
+    pub const UNKNOWN_CLIENT: Self = Self(6);
+    /// `CreateTopic` for an existing name with a different reliability or world-basedness.
+    pub const TOPIC_MISMATCH: Self = Self(7);
+    /// `MoveTopic` on a topic that is not world-based.
+    pub const NOT_WORLD_TOPIC: Self = Self(8);
+    /// The client could not keep up with its reliable traffic and is disconnected. Fatal.
+    pub const SLOW_CONSUMER: Self = Self(9);
+
+    /// True if the broker closes the connection after sending this error.
+    #[must_use]
+    pub const fn is_fatal(self) -> bool {
+        matches!(self.0, 1..=3 | 9)
+    }
+
+    fn name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::PROTOCOL_VIOLATION => "protocol violation",
+            Self::VERSION_MISMATCH => "version mismatch",
+            Self::AUTH_FAILED => "authentication failed",
+            Self::NOT_PERMITTED => "not permitted",
+            Self::UNKNOWN_TOPIC => "unknown topic",
+            Self::UNKNOWN_CLIENT => "unknown client",
+            Self::TOPIC_MISMATCH => "topic mismatch",
+            Self::NOT_WORLD_TOPIC => "not a world topic",
+            Self::SLOW_CONSUMER => "slow consumer",
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.name() {
+            Some(n) => f.write_str(n),
+            None => write!(f, "error {}", self.0),
+        }
+    }
+}
 
 /// Messages a client (player or dedicated server) sends to the broker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMessage {
-    /// First message on a connection.
+    /// First message on a connection. Answered by [`ServerMessage::Welcome`] or a fatal error.
     Hello {
         /// Must equal [`crate::PROTOCOL_VERSION`].
         version: u16,
@@ -28,7 +88,20 @@ pub enum ClientMessage {
         /// Credential. At most [`Limits::max_token_len`] bytes.
         token: Bytes,
     },
-    /// Create a topic (dedicated servers only). Answered by [`ServerMessage::TopicCreated`].
+    /// Any later request.
+    Request {
+        /// Echoed in the response.
+        id: RequestId,
+        /// The request.
+        request: Request,
+    },
+}
+
+/// Requests a client makes after the handshake. All are reserved to dedicated servers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    /// Create a topic, or get the alias of an existing one with the same name and attributes.
+    /// Answered by [`ServerMessage::TopicCreated`].
     CreateTopic {
         /// Topic name.
         name: TopicName,
@@ -37,41 +110,40 @@ pub enum ClientMessage {
         /// `Some` for world-based topics.
         world: Option<WorldPlacement>,
     },
-    /// Delete a topic (dedicated servers only).
+    /// Delete a topic. Subscribers get [`ServerMessage::TopicLost`].
     DeleteTopic {
         /// Topic to delete.
         topic: TopicAlias,
     },
-    /// Move a world-based topic or change its radius (dedicated servers only).
+    /// Move a world-based topic or change its radius. Not acknowledged (high frequency).
     MoveTopic {
         /// Topic to move.
         topic: TopicAlias,
         /// New placement.
         placement: WorldPlacement,
     },
-    /// Set a player's position, used by relevancy (dedicated servers only).
+    /// Set a player's position, used by relevancy. Not acknowledged (high frequency).
     SetClientPosition {
         /// Player to move.
         client: ClientId,
         /// New position.
         position: Position,
     },
-    /// Subscribe a player to a topic (dedicated servers only).
+    /// Subscribe a player to a topic.
     SubscribeClient {
         /// Player to subscribe.
         client: ClientId,
         /// Topic.
         topic: TopicAlias,
     },
-    /// Unsubscribe a player from a topic (dedicated servers only).
+    /// Unsubscribe a player from a topic.
     UnsubscribeClient {
         /// Player to unsubscribe.
         client: ClientId,
         /// Topic.
         topic: TopicAlias,
     },
-    /// Subscribe the sender to every current and future topic matching `filter`
-    /// (dedicated servers only).
+    /// Subscribe the sender to every current and future topic matching `filter`.
     Subscribe {
         /// Topic filter, may contain wildcards.
         filter: TopicFilter,
@@ -83,6 +155,25 @@ pub enum ClientMessage {
     },
 }
 
+impl Request {
+    /// True if `role` may make this request.
+    #[must_use]
+    pub fn permitted(&self, role: Role) -> bool {
+        // Players only publish; every control request belongs to dedicated servers.
+        role == Role::DedicatedServer
+    }
+
+    /// True if success is answered with [`ServerMessage::Ok`]. `CreateTopic` gets
+    /// `TopicCreated` instead; high-frequency updates only report failures.
+    #[must_use]
+    pub fn expects_ok(&self) -> bool {
+        !matches!(
+            self,
+            Self::CreateTopic { .. } | Self::MoveTopic { .. } | Self::SetClientPosition { .. }
+        )
+    }
+}
+
 /// Messages the broker sends to a client.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
@@ -91,12 +182,17 @@ pub enum ServerMessage {
         /// Identifier assigned to this connection.
         client: ClientId,
     },
-    /// A topic was created by this client.
+    /// Answer to [`Request::CreateTopic`].
     TopicCreated {
-        /// Name from the request, to correlate.
-        name: TopicName,
-        /// Assigned alias.
+        /// The request.
+        request: RequestId,
+        /// Topic alias (existing one if the topic already existed).
         topic: TopicAlias,
+    },
+    /// A request succeeded. See [`Request::expects_ok`].
+    Ok {
+        /// The request.
+        request: RequestId,
     },
     /// The client is now subscribed to a topic (by relevancy, a dedicated server or a filter).
     TopicDiscovered {
@@ -112,11 +208,13 @@ pub enum ServerMessage {
         /// Topic alias.
         topic: TopicAlias,
     },
-    /// A request failed, or the connection is about to be closed.
+    /// A request failed, or (if the code is fatal) the connection is about to be closed.
     Error {
+        /// The failed request, if the error is tied to one.
+        request: Option<RequestId>,
         /// Error code.
         code: ErrorCode,
-        /// Human-readable detail, for logs.
+        /// Human-readable detail, for logs. At most [`MAX_REASON_LEN`] bytes.
         reason: String,
     },
 }
@@ -135,9 +233,10 @@ mod id {
 
     pub(super) const WELCOME: u64 = 0;
     pub(super) const TOPIC_CREATED: u64 = 1;
-    pub(super) const TOPIC_DISCOVERED: u64 = 2;
-    pub(super) const TOPIC_LOST: u64 = 3;
-    pub(super) const ERROR: u64 = 4;
+    pub(super) const OK: u64 = 2;
+    pub(super) const TOPIC_DISCOVERED: u64 = 3;
+    pub(super) const TOPIC_LOST: u64 = 4;
+    pub(super) const ERROR: u64 = 5;
 }
 
 /// Max length of [`ServerMessage::Error`] reasons. Longer reasons are truncated on encode.
@@ -161,6 +260,21 @@ fn put_client(buf: &mut BytesMut, c: ClientId) {
     varint::put(buf, c.0.into());
 }
 
+fn put_request(buf: &mut BytesMut, r: Option<RequestId>) {
+    varint::put(buf, r.map_or(0, |r| r.0.get()).into());
+}
+
+fn get_request(buf: &mut impl Buf) -> Result<Option<RequestId>, DecodeError> {
+    Ok(NonZeroU32::new(varint::get_u32(buf, "request id")?).map(RequestId))
+}
+
+fn get_required_request(buf: &mut impl Buf) -> Result<RequestId, DecodeError> {
+    get_request(buf)?.ok_or(DecodeError::InvalidValue {
+        what: "request id",
+        value: 0,
+    })
+}
+
 fn finish<T>(body: &Bytes, msg: T) -> Result<T, DecodeError> {
     match body.remaining() {
         0 => Ok(msg),
@@ -171,60 +285,68 @@ fn finish<T>(body: &Bytes, msg: T) -> Result<T, DecodeError> {
 impl ClientMessage {
     /// Appends this message as a complete frame.
     pub fn encode(&self, buf: &mut BytesMut) {
-        match self {
+        let (id, request) = match self {
             Self::Hello {
                 version,
                 role,
                 token,
-            } => frame(buf, id::HELLO, |b| {
-                varint::put(b, (*version).into());
-                role.encode(b);
-                varint::put(b, token.len() as u64);
-                b.put_slice(token);
-            }),
-            Self::CreateTopic {
-                name,
-                reliability,
-                world,
-            } => frame(buf, id::CREATE_TOPIC, |b| {
-                put_str(b, name.as_str());
-                reliability.encode(b);
-                match world {
-                    None => b.put_u8(0),
-                    Some(w) => {
-                        b.put_u8(1);
-                        w.encode(b);
+            } => {
+                return frame(buf, id::HELLO, |b| {
+                    varint::put(b, (*version).into());
+                    role.encode(b);
+                    varint::put(b, token.len() as u64);
+                    b.put_slice(token);
+                });
+            }
+            Self::Request { id, request } => (Some(*id), request),
+        };
+        let ty = match request {
+            Request::CreateTopic { .. } => id::CREATE_TOPIC,
+            Request::DeleteTopic { .. } => id::DELETE_TOPIC,
+            Request::MoveTopic { .. } => id::MOVE_TOPIC,
+            Request::SetClientPosition { .. } => id::SET_CLIENT_POSITION,
+            Request::SubscribeClient { .. } => id::SUBSCRIBE_CLIENT,
+            Request::UnsubscribeClient { .. } => id::UNSUBSCRIBE_CLIENT,
+            Request::Subscribe { .. } => id::SUBSCRIBE,
+            Request::Unsubscribe { .. } => id::UNSUBSCRIBE,
+        };
+        frame(buf, ty, |b| {
+            put_request(b, id);
+            match request {
+                Request::CreateTopic {
+                    name,
+                    reliability,
+                    world,
+                } => {
+                    put_str(b, name.as_str());
+                    reliability.encode(b);
+                    match world {
+                        None => b.put_u8(0),
+                        Some(w) => {
+                            b.put_u8(1);
+                            w.encode(b);
+                        }
                     }
                 }
-            }),
-            Self::DeleteTopic { topic } => frame(buf, id::DELETE_TOPIC, |b| put_alias(b, *topic)),
-            Self::MoveTopic { topic, placement } => frame(buf, id::MOVE_TOPIC, |b| {
-                put_alias(b, *topic);
-                placement.encode(b);
-            }),
-            Self::SetClientPosition { client, position } => {
-                frame(buf, id::SET_CLIENT_POSITION, |b| {
+                Request::DeleteTopic { topic } => put_alias(b, *topic),
+                Request::MoveTopic { topic, placement } => {
+                    put_alias(b, *topic);
+                    placement.encode(b);
+                }
+                Request::SetClientPosition { client, position } => {
                     put_client(b, *client);
                     position.encode(b);
-                });
-            }
-            Self::SubscribeClient { client, topic } => frame(buf, id::SUBSCRIBE_CLIENT, |b| {
-                put_client(b, *client);
-                put_alias(b, *topic);
-            }),
-            Self::UnsubscribeClient { client, topic } => {
-                frame(buf, id::UNSUBSCRIBE_CLIENT, |b| {
+                }
+                Request::SubscribeClient { client, topic }
+                | Request::UnsubscribeClient { client, topic } => {
                     put_client(b, *client);
                     put_alias(b, *topic);
-                });
+                }
+                Request::Subscribe { filter } | Request::Unsubscribe { filter } => {
+                    put_str(b, filter.as_str());
+                }
             }
-            Self::Subscribe { filter } => {
-                frame(buf, id::SUBSCRIBE, |b| put_str(b, filter.as_str()));
-            }
-            Self::Unsubscribe { filter } => {
-                frame(buf, id::UNSUBSCRIBE, |b| put_str(b, filter.as_str()));
-            }
-        }
+        });
     }
 
     /// Decodes a frame body (as returned by [`crate::FrameReader`]).
@@ -233,22 +355,28 @@ impl ClientMessage {
     /// If the body is malformed, exceeds `limits`, or has trailing bytes.
     pub fn decode(mut body: Bytes, limits: &Limits) -> Result<Self, DecodeError> {
         let b = &mut body;
-        let msg = match varint::get(b)? {
-            id::HELLO => {
-                let version = varint::get(b)?;
-                let version = u16::try_from(version).map_err(|_| DecodeError::InvalidValue {
-                    what: "version",
-                    value: version,
-                })?;
-                let role = Role::decode(b)?;
-                let len = varint::get_len(b, limits.max_token_len)?;
-                Self::Hello {
-                    version,
-                    role,
-                    token: b.split_to(len),
-                }
-            }
-            id::CREATE_TOPIC => Self::CreateTopic {
+        let ty = varint::get(b)?;
+        if ty == id::HELLO {
+            let version = varint::get(b)?;
+            let version = u16::try_from(version).map_err(|_| DecodeError::InvalidValue {
+                what: "version",
+                value: version,
+            })?;
+            let role = Role::decode(b)?;
+            let len = varint::get_len(b, limits.max_token_len)?;
+            let msg = Self::Hello {
+                version,
+                role,
+                token: b.split_to(len),
+            };
+            return finish(&body, msg);
+        }
+        if !(id::CREATE_TOPIC..=id::UNSUBSCRIBE).contains(&ty) {
+            return Err(DecodeError::UnknownMessageType(ty));
+        }
+        let id = get_required_request(b)?;
+        let request = match ty {
+            id::CREATE_TOPIC => Request::CreateTopic {
                 name: TopicName::decode(b)?,
                 reliability: Reliability::decode(b)?,
                 world: match get_u8(b)? {
@@ -262,34 +390,33 @@ impl ClientMessage {
                     }
                 },
             },
-            id::DELETE_TOPIC => Self::DeleteTopic {
+            id::DELETE_TOPIC => Request::DeleteTopic {
                 topic: TopicAlias::decode(b)?,
             },
-            id::MOVE_TOPIC => Self::MoveTopic {
+            id::MOVE_TOPIC => Request::MoveTopic {
                 topic: TopicAlias::decode(b)?,
                 placement: WorldPlacement::decode(b)?,
             },
-            id::SET_CLIENT_POSITION => Self::SetClientPosition {
+            id::SET_CLIENT_POSITION => Request::SetClientPosition {
                 client: ClientId::decode(b)?,
                 position: Position::decode(b)?,
             },
-            id::SUBSCRIBE_CLIENT => Self::SubscribeClient {
+            id::SUBSCRIBE_CLIENT => Request::SubscribeClient {
                 client: ClientId::decode(b)?,
                 topic: TopicAlias::decode(b)?,
             },
-            id::UNSUBSCRIBE_CLIENT => Self::UnsubscribeClient {
+            id::UNSUBSCRIBE_CLIENT => Request::UnsubscribeClient {
                 client: ClientId::decode(b)?,
                 topic: TopicAlias::decode(b)?,
             },
-            id::SUBSCRIBE => Self::Subscribe {
+            id::SUBSCRIBE => Request::Subscribe {
                 filter: TopicFilter::decode(b)?,
             },
-            id::UNSUBSCRIBE => Self::Unsubscribe {
+            _ => Request::Unsubscribe {
                 filter: TopicFilter::decode(b)?,
             },
-            ty => return Err(DecodeError::UnknownMessageType(ty)),
         };
-        finish(&body, msg)
+        finish(&body, Self::Request { id, request })
     }
 }
 
@@ -298,10 +425,11 @@ impl ServerMessage {
     pub fn encode(&self, buf: &mut BytesMut) {
         match self {
             Self::Welcome { client } => frame(buf, id::WELCOME, |b| put_client(b, *client)),
-            Self::TopicCreated { name, topic } => frame(buf, id::TOPIC_CREATED, |b| {
-                put_str(b, name.as_str());
+            Self::TopicCreated { request, topic } => frame(buf, id::TOPIC_CREATED, |b| {
+                put_request(b, Some(*request));
                 put_alias(b, *topic);
             }),
+            Self::Ok { request } => frame(buf, id::OK, |b| put_request(b, Some(*request))),
             Self::TopicDiscovered {
                 topic,
                 name,
@@ -312,7 +440,12 @@ impl ServerMessage {
                 reliability.encode(b);
             }),
             Self::TopicLost { topic } => frame(buf, id::TOPIC_LOST, |b| put_alias(b, *topic)),
-            Self::Error { code, reason } => frame(buf, id::ERROR, |b| {
+            Self::Error {
+                request,
+                code,
+                reason,
+            } => frame(buf, id::ERROR, |b| {
+                put_request(b, *request);
                 varint::put(b, code.0.into());
                 put_str(b, truncate(reason, MAX_REASON_LEN));
             }),
@@ -330,8 +463,11 @@ impl ServerMessage {
                 client: ClientId::decode(b)?,
             },
             id::TOPIC_CREATED => Self::TopicCreated {
-                name: TopicName::decode(b)?,
+                request: get_required_request(b)?,
                 topic: TopicAlias::decode(b)?,
+            },
+            id::OK => Self::Ok {
+                request: get_required_request(b)?,
             },
             id::TOPIC_DISCOVERED => Self::TopicDiscovered {
                 topic: TopicAlias::decode(b)?,
@@ -342,12 +478,23 @@ impl ServerMessage {
                 topic: TopicAlias::decode(b)?,
             },
             id::ERROR => Self::Error {
+                request: get_request(b)?,
                 code: ErrorCode(varint::get_u32(b, "error code")?),
                 reason: get_str(b, MAX_REASON_LEN)?,
             },
             ty => return Err(DecodeError::UnknownMessageType(ty)),
         };
         finish(&body, msg)
+    }
+
+    /// Builds an error message, truncating `reason` if needed.
+    #[must_use]
+    pub fn error(request: Option<RequestId>, code: ErrorCode, reason: impl Into<String>) -> Self {
+        Self::Error {
+            request,
+            code,
+            reason: reason.into(),
+        }
     }
 }
 
@@ -377,16 +524,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_type_and_trailing_bytes() {
+    fn rejects_unknown_type_trailing_bytes_and_zero_request_id() {
         let l = Limits::default();
         assert_eq!(
             ClientMessage::decode(Bytes::from_static(&[42]), &l),
             Err(DecodeError::UnknownMessageType(42))
         );
-        // DeleteTopic(5) followed by a stray byte.
+        // DeleteTopic, request 1, topic 5, then a stray byte.
         assert_eq!(
-            ClientMessage::decode(Bytes::from_static(&[2, 5, 0]), &l),
+            ClientMessage::decode(Bytes::from_static(&[2, 1, 5, 0]), &l),
             Err(DecodeError::TrailingBytes(1))
+        );
+        // DeleteTopic with request id 0.
+        assert_eq!(
+            ClientMessage::decode(Bytes::from_static(&[2, 0, 5]), &l),
+            Err(DecodeError::InvalidValue {
+                what: "request id",
+                value: 0
+            })
         );
     }
 
@@ -412,17 +567,28 @@ mod tests {
     #[test]
     fn error_reason_truncated_on_char_boundary() {
         let mut buf = BytesMut::new();
-        ServerMessage::Error {
-            code: ErrorCode(7),
-            reason: "é".repeat(200),
-        }
-        .encode(&mut buf);
+        ServerMessage::error(None, ErrorCode(7), "é".repeat(200)).encode(&mut buf);
         let ServerMessage::Error { reason, .. } =
             ServerMessage::decode(body(&buf, &Limits::default())).unwrap()
         else {
             panic!("wrong message");
         };
         assert_eq!(reason.len(), 254);
+    }
+
+    #[test]
+    fn error_code_table() {
+        for c in [
+            ErrorCode::PROTOCOL_VIOLATION,
+            ErrorCode::VERSION_MISMATCH,
+            ErrorCode::AUTH_FAILED,
+            ErrorCode::SLOW_CONSUMER,
+        ] {
+            assert!(c.is_fatal(), "{c}");
+        }
+        assert!(!ErrorCode::NOT_PERMITTED.is_fatal());
+        assert_eq!(ErrorCode::TOPIC_MISMATCH.to_string(), "topic mismatch");
+        assert_eq!(ErrorCode(1000).to_string(), "error 1000");
     }
 
     pub(crate) mod strategies {
@@ -447,6 +613,10 @@ mod tests {
             any::<u32>().prop_map(ClientId)
         }
 
+        fn request_id() -> impl Strategy<Value = RequestId> {
+            (1..=u32::MAX).prop_map(|v| RequestId(NonZeroU32::new(v).unwrap()))
+        }
+
         fn coord() -> impl Strategy<Value = f32> {
             -1.0e6f32..1.0e6
         }
@@ -469,6 +639,29 @@ mod tests {
             prop_oneof![Just(Reliability::Unreliable), Just(Reliability::Reliable)]
         }
 
+        fn request() -> impl Strategy<Value = Request> {
+            prop_oneof![
+                (name(), reliability(), proptest::option::of(placement())).prop_map(
+                    |(name, reliability, world)| Request::CreateTopic {
+                        name,
+                        reliability,
+                        world
+                    }
+                ),
+                alias().prop_map(|topic| Request::DeleteTopic { topic }),
+                (alias(), placement())
+                    .prop_map(|(topic, placement)| Request::MoveTopic { topic, placement }),
+                (client(), position())
+                    .prop_map(|(client, position)| Request::SetClientPosition { client, position }),
+                (client(), alias())
+                    .prop_map(|(client, topic)| Request::SubscribeClient { client, topic }),
+                (client(), alias())
+                    .prop_map(|(client, topic)| Request::UnsubscribeClient { client, topic }),
+                filter().prop_map(|filter| Request::Subscribe { filter }),
+                filter().prop_map(|filter| Request::Unsubscribe { filter }),
+            ]
+        }
+
         pub(crate) fn client_message() -> impl Strategy<Value = ClientMessage> {
             prop_oneof![
                 (
@@ -481,33 +674,17 @@ mod tests {
                         role,
                         token: token.into()
                     }),
-                (name(), reliability(), proptest::option::of(placement())).prop_map(
-                    |(name, reliability, world)| ClientMessage::CreateTopic {
-                        name,
-                        reliability,
-                        world
-                    }
-                ),
-                alias().prop_map(|topic| ClientMessage::DeleteTopic { topic }),
-                (alias(), placement())
-                    .prop_map(|(topic, placement)| ClientMessage::MoveTopic { topic, placement }),
-                (client(), position()).prop_map(|(client, position)| {
-                    ClientMessage::SetClientPosition { client, position }
-                }),
-                (client(), alias())
-                    .prop_map(|(client, topic)| ClientMessage::SubscribeClient { client, topic }),
-                (client(), alias())
-                    .prop_map(|(client, topic)| ClientMessage::UnsubscribeClient { client, topic }),
-                filter().prop_map(|filter| ClientMessage::Subscribe { filter }),
-                filter().prop_map(|filter| ClientMessage::Unsubscribe { filter }),
+                (request_id(), request())
+                    .prop_map(|(id, request)| ClientMessage::Request { id, request }),
             ]
         }
 
         pub(crate) fn server_message() -> impl Strategy<Value = ServerMessage> {
             prop_oneof![
                 client().prop_map(|client| ServerMessage::Welcome { client }),
-                (name(), alias())
-                    .prop_map(|(name, topic)| ServerMessage::TopicCreated { name, topic }),
+                (request_id(), alias())
+                    .prop_map(|(request, topic)| ServerMessage::TopicCreated { request, topic }),
+                request_id().prop_map(|request| ServerMessage::Ok { request }),
                 (alias(), name(), reliability()).prop_map(|(topic, name, reliability)| {
                     ServerMessage::TopicDiscovered {
                         topic,
@@ -516,10 +693,16 @@ mod tests {
                     }
                 }),
                 alias().prop_map(|topic| ServerMessage::TopicLost { topic }),
-                (any::<u32>(), "[ -~]{0,64}").prop_map(|(code, reason)| ServerMessage::Error {
-                    code: ErrorCode(code),
-                    reason
-                }),
+                (
+                    proptest::option::of(request_id()),
+                    any::<u32>(),
+                    "[ -~]{0,64}"
+                )
+                    .prop_map(|(request, code, reason)| ServerMessage::error(
+                        request,
+                        ErrorCode(code),
+                        reason
+                    )),
             ]
         }
     }

@@ -5,25 +5,30 @@
 //!
 //! Three channels per connection:
 //! - **Control**: one bidirectional stream of [`ClientMessage`] / [`ServerMessage`] frames,
-//!   read with a [`FrameReader`].
+//!   read with a [`FrameReader`] and interpreted by a [`ServerSession`] / [`ClientSession`].
 //! - **Reliable topics**: one uni stream per (peer, topic), read with a [`TopicStreamReader`].
 //! - **Unreliable topics**: datagrams packed with a [`DatagramWriter`], read with
 //!   [`read_datagram`].
+//!
+//! Data sent by the broker to dedicated servers carries the publisher's [`ClientId`]; data to
+//! players and from any client does not.
 
 mod control;
 mod datagram;
 mod error;
 mod frame;
+mod session;
 mod types;
 pub mod varint;
 
-pub use control::{ClientMessage, ErrorCode, MAX_REASON_LEN, ServerMessage};
+pub use control::{ClientMessage, ErrorCode, MAX_REASON_LEN, Request, RequestId, ServerMessage};
 pub use datagram::{DatagramReader, DatagramWriter, read_datagram};
 pub use error::{DecodeError, EncodeError, TopicError};
-pub use frame::{FrameReader, TopicStreamReader, put_frame_len, put_stream_header};
+pub use frame::{FrameReader, TopicStreamReader, put_frame_header, put_stream_header};
+pub use session::{ClientSession, Event, Input, ServerSession, SessionError, TopicInfo};
 pub use types::{
-    ClientId, MAX_TOPIC_LEN, Position, Reliability, Role, TopicAlias, TopicFilter, TopicName,
-    WorldPlacement,
+    ClientId, MAX_TOPIC_LEN, Message, Position, Reliability, Role, TopicAlias, TopicFilter,
+    TopicName, WorldPlacement,
 };
 
 /// Protocol version carried in the handshake. Peers with a different version are rejected.

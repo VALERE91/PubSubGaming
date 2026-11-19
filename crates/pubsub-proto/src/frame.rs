@@ -3,7 +3,8 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::{DecodeError, TopicAlias, varint};
+use crate::types::{body_len, put_publisher, split_body};
+use crate::{ClientId, DecodeError, Message, TopicAlias, varint};
 
 /// Reads `[len: varint][len bytes]` frames from a byte stream.
 #[derive(Debug)]
@@ -74,20 +75,30 @@ impl FrameReader {
     }
 }
 
-/// Reads a reliable topic stream: `[topic alias: varint]` then `[len: varint][payload]` frames.
+/// Reads a reliable topic stream: `[topic alias: varint]`, then frames
+/// `[len: varint][publisher: varint, only toward dedicated servers][payload]`.
 #[derive(Debug)]
 pub struct TopicStreamReader {
     frames: FrameReader,
     topic: Option<TopicAlias>,
+    with_publisher: bool,
 }
 
 impl TopicStreamReader {
-    /// Creates a reader that rejects payloads longer than `max_payload_len`.
+    /// Creates a reader that rejects payloads longer than `max_payload_len`. Set
+    /// `with_publisher` when reading broker-to-dedicated-server streams.
     #[must_use]
-    pub fn new(max_payload_len: usize) -> Self {
+    pub fn new(max_payload_len: usize, with_publisher: bool) -> Self {
+        // The frame also holds the publisher varint (8 bytes for u32 values >= 2^30).
+        let extra = if with_publisher {
+            varint::len(u32::MAX.into())
+        } else {
+            0
+        };
         Self {
-            frames: FrameReader::new(max_payload_len),
+            frames: FrameReader::new(max_payload_len + extra),
             topic: None,
+            with_publisher,
         }
     }
 
@@ -107,11 +118,12 @@ impl TopicStreamReader {
         self.topic
     }
 
-    /// Returns the next complete payload with its topic, or `Ok(None)` if more bytes are needed.
+    /// Returns the next complete message, or `Ok(None)` if more bytes are needed.
     ///
     /// # Errors
-    /// If the header is not a valid alias or a payload exceeds the limit.
-    pub fn next_message(&mut self) -> Result<Option<(TopicAlias, Bytes)>, DecodeError> {
+    /// If the header is not a valid alias, a payload exceeds the limit, or a publisher id is
+    /// malformed.
+    pub fn next_message(&mut self) -> Result<Option<Message>, DecodeError> {
         let topic = if let Some(t) = self.topic {
             t
         } else {
@@ -125,7 +137,10 @@ impl TopicStreamReader {
             self.frames.buf.advance(n);
             *self.topic.insert(t)
         };
-        Ok(self.frames.next_frame()?.map(|p| (topic, p)))
+        self.frames
+            .next_frame()?
+            .map(|body| split_body(topic, body, self.with_publisher))
+            .transpose()
     }
 
     /// See [`FrameReader::buffered`].
@@ -140,10 +155,12 @@ pub fn put_stream_header(buf: &mut impl BufMut, topic: TopicAlias) {
     varint::put(buf, topic.0.into());
 }
 
-/// Writes the length prefix of one stream frame. Send it followed by the payload itself (e.g.
-/// with quinn's `write_chunks`), so the payload is never copied.
-pub fn put_frame_len(buf: &mut impl BufMut, len: usize) {
-    varint::put(buf, len as u64);
+/// Writes the header of one stream frame (length, then the publisher when sending to a
+/// dedicated server). Send it followed by the payload itself (e.g. with quinn's
+/// `write_chunks`), so the payload is never copied.
+pub fn put_frame_header(buf: &mut impl BufMut, publisher: Option<ClientId>, payload_len: usize) {
+    varint::put(buf, body_len(publisher, payload_len) as u64);
+    put_publisher(buf, publisher);
 }
 
 #[cfg(test)]
@@ -151,14 +168,22 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn stream_bytes(topic: u32, payloads: &[Vec<u8>]) -> Vec<u8> {
+    fn stream_bytes(topic: u32, publisher: Option<ClientId>, payloads: &[Vec<u8>]) -> Vec<u8> {
         let mut out = Vec::new();
         put_stream_header(&mut out, TopicAlias(topic));
         for p in payloads {
-            put_frame_len(&mut out, p.len());
+            put_frame_header(&mut out, publisher, p.len());
             out.extend_from_slice(p);
         }
         out
+    }
+
+    fn msg(topic: u32, publisher: Option<ClientId>, payload: &'static [u8]) -> Message {
+        Message {
+            topic: TopicAlias(topic),
+            publisher,
+            payload: Bytes::from_static(payload),
+        }
     }
 
     #[test]
@@ -178,15 +203,21 @@ mod tests {
 
     #[test]
     fn empty_frames_are_allowed() {
-        let mut r = TopicStreamReader::new(10);
-        r.push(&stream_bytes(3, &[vec![], vec![1]]));
-        assert_eq!(r.next_message(), Ok(Some((TopicAlias(3), Bytes::new()))));
-        assert_eq!(
-            r.next_message(),
-            Ok(Some((TopicAlias(3), Bytes::from_static(&[1]))))
-        );
+        let mut r = TopicStreamReader::new(10, false);
+        r.push(&stream_bytes(3, None, &[vec![], vec![1]]));
+        assert_eq!(r.next_message(), Ok(Some(msg(3, None, &[]))));
+        assert_eq!(r.next_message(), Ok(Some(msg(3, None, &[1]))));
         assert_eq!(r.next_message(), Ok(None));
         assert_eq!(r.buffered(), 0);
+    }
+
+    #[test]
+    fn publisher_is_carried_and_cap_still_applies_to_payload() {
+        let p = Some(ClientId(70_000)); // 4-byte varint
+        let mut r = TopicStreamReader::new(10, true);
+        r.push(&stream_bytes(3, p, &[vec![7; 10]]));
+        let m = r.next_message().unwrap().unwrap();
+        assert_eq!((m.publisher, m.payload.len()), (p, 10));
     }
 
     proptest! {
@@ -194,17 +225,19 @@ mod tests {
         #[test]
         fn chunking_is_transparent(
             topic in any::<u32>(),
+            publisher in proptest::option::of(any::<u32>().prop_map(ClientId)),
             payloads in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..300), 0..20),
             chunk in 1usize..64,
         ) {
-            let bytes = stream_bytes(topic, &payloads);
-            let mut r = TopicStreamReader::new(300);
+            let bytes = stream_bytes(topic, publisher, &payloads);
+            let mut r = TopicStreamReader::new(300, publisher.is_some());
             let mut got = Vec::new();
             for c in bytes.chunks(chunk) {
                 r.push(c);
-                while let Some((t, p)) = r.next_message()? {
-                    prop_assert_eq!(t, TopicAlias(topic));
-                    got.push(p.to_vec());
+                while let Some(m) = r.next_message()? {
+                    prop_assert_eq!(m.topic, TopicAlias(topic));
+                    prop_assert_eq!(m.publisher, publisher);
+                    got.push(m.payload.to_vec());
                 }
             }
             prop_assert_eq!(got, payloads);
