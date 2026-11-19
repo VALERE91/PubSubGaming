@@ -1,15 +1,57 @@
 //! Sans-IO wire protocol for the gaming PubSub: framing, codec and session state machines.
 //!
-//! This crate performs no I/O and depends on no async runtime. It turns bytes into events and
-//! events into bytes; transports (quinn) live in `pubsub-server` and `pubsub-client`.
+//! This crate performs no I/O and depends on no async runtime. It turns bytes into messages and
+//! messages into bytes; transports (quinn) live in `pubsub-server` and `pubsub-client`.
+//!
+//! Three channels per connection:
+//! - **Control**: one bidirectional stream of [`ClientMessage`] / [`ServerMessage`] frames,
+//!   read with a [`FrameReader`].
+//! - **Reliable topics**: one uni stream per (peer, topic), read with a [`TopicStreamReader`].
+//! - **Unreliable topics**: datagrams packed with a [`DatagramWriter`], read with
+//!   [`read_datagram`].
+
+mod control;
+mod datagram;
+mod error;
+mod frame;
+mod types;
+pub mod varint;
+
+pub use control::{ClientMessage, ErrorCode, MAX_REASON_LEN, ServerMessage};
+pub use datagram::{DatagramReader, DatagramWriter, read_datagram};
+pub use error::{DecodeError, EncodeError, TopicError};
+pub use frame::{FrameReader, TopicStreamReader, put_frame_len, put_stream_header};
+pub use types::{
+    ClientId, MAX_TOPIC_LEN, Position, Reliability, Role, TopicAlias, TopicFilter, TopicName,
+    WorldPlacement,
+};
 
 /// Protocol version carried in the handshake. Peers with a different version are rejected.
 pub const PROTOCOL_VERSION: u16 = 1;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn protocol_version_is_set() {
-        assert_eq!(super::PROTOCOL_VERSION, 1);
+/// Size caps enforced while decoding, so a peer cannot make us allocate arbitrary memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Max reliable message payload, in bytes. Default 1 MiB.
+    pub max_payload_len: usize,
+    /// Max handshake token, in bytes. Default 1 KiB.
+    pub max_token_len: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_payload_len: 1 << 20,
+            max_token_len: 1 << 10,
+        }
+    }
+}
+
+impl Limits {
+    /// Max control frame body. Every control message is a few varints plus at most one topic
+    /// name or one token, so this follows from the token cap.
+    #[must_use]
+    pub fn max_control_frame_len(&self) -> usize {
+        self.max_token_len + 512
     }
 }
