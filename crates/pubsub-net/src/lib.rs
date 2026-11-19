@@ -15,7 +15,7 @@ use pubsub_proto::{
     put_frame_header, put_stream_header,
 };
 use tokio::sync::Notify;
-use tracing::debug;
+use tracing::{debug, info};
 
 /// Binds a UDP socket with kernel buffers as close to `buffer_bytes` as the OS allows.
 /// Default buffers (under 1 MiB) overflow under load and the losses throttle QUIC congestion
@@ -46,10 +46,29 @@ pub fn endpoint(
     buffer_bytes: usize,
     server: Option<quinn::ServerConfig>,
 ) -> std::io::Result<quinn::Endpoint> {
+    let socket = udp_socket(addr, buffer_bytes)?;
+    // quinn-udp silently falls back to one datagram per syscall where the OS or NIC refuses
+    // segmentation offload (common in VMs and containers): say what this host granted.
+    if let Ok(s) = quinn_udp::UdpSocketState::new((&socket).into()) {
+        let (gso, gro) = (s.max_gso_segments(), s.gro_segments());
+        if server.is_some() {
+            info!(
+                gso,
+                gro,
+                "UDP offload: datagrams per send syscall (gso), per receive buffer (gro); 1 = none"
+            );
+        } else {
+            debug!(
+                gso,
+                gro,
+                "UDP offload: datagrams per send syscall (gso), per receive buffer (gro); 1 = none"
+            );
+        }
+    }
     quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         server,
-        udp_socket(addr, buffer_bytes)?,
+        socket,
         Arc::new(quinn::TokioRuntime),
     )
 }
