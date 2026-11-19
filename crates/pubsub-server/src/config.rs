@@ -30,6 +30,18 @@ pub struct Config {
     pub max_uni_streams: u32,
     /// Idle timeout, in milliseconds. Clients send keepalives well within it.
     pub idle_timeout_ms: u64,
+    /// Microseconds a client's send task waits after a wakeup before draining, so messages
+    /// fanned out by several shards share packets. 0 = yield once.
+    pub send_linger_us: u64,
+    /// Worker threads (shards, parsing, relevancy). Defaults to `min(cores, 4)`: on a 16-core
+    /// Mac, 4 gave the best tail latency for 1k players and more threads only added wakeup
+    /// overhead. Measure on your hardware.
+    pub worker_threads: Option<usize>,
+    /// Threads running QUIC socket I/O, separate from the worker threads (shards, parsing).
+    /// Keep it small: threads sharing one UDP socket contend in the kernel.
+    pub io_threads: usize,
+    /// UDP socket send/receive buffer size requested from the OS (it may cap it).
+    pub socket_buffer_bytes: usize,
     /// Seconds between metrics log lines; 0 disables them.
     pub metrics_interval_secs: u64,
     /// Relevancy settings.
@@ -75,6 +87,10 @@ impl Default for Config {
             max_connections: 15_000,
             max_uni_streams: 1024,
             idle_timeout_ms: 10_000,
+            socket_buffer_bytes: 8 << 20,
+            send_linger_us: 1000,
+            io_threads: 2,
+            worker_threads: None,
             metrics_interval_secs: 10,
             relevancy: RelevancyConfig::default(),
         }
@@ -104,6 +120,19 @@ impl Config {
     pub(crate) fn shard_count(&self) -> usize {
         self.shards
             .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// Worker threads for the main runtime.
+    #[must_use]
+    pub fn worker_count(&self) -> usize {
+        self.worker_threads
+            .or_else(|| {
+                std::thread::available_parallelism()
+                    .ok()
+                    .map(|n| n.get().min(4))
+            })
             .unwrap_or(1)
             .max(1)
     }

@@ -110,7 +110,7 @@ impl Client {
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let endpoint = quinn::Endpoint::client(bind)?;
+        let endpoint = crate::endpoint(bind, config.socket_buffer_bytes)?;
         Self::connect_on(&endpoint, config).await
     }
 
@@ -164,7 +164,10 @@ impl Client {
         let (tx, events) = mpsc::channel(config.event_capacity.max(1));
 
         let s = shared.clone();
-        tokio::spawn(async move { pubsub_net::send_loop(s.conn.clone(), &s.outbox, send).await });
+        let linger = config.send_linger;
+        tokio::spawn(async move {
+            pubsub_net::send_loop(s.conn.clone(), &s.outbox, send, linger).await;
+        });
         tokio::spawn(control_reader(shared.clone(), recv, frames, tx.clone()));
         tokio::spawn(datagram_reader(shared.clone(), tx.clone()));
         tokio::spawn(stream_acceptor(shared.clone(), tx.clone()));
@@ -327,6 +330,12 @@ impl Client {
     /// The next event if one is ready.
     pub fn try_next_event(&mut self) -> Option<ClientEvent> {
         self.events.try_recv().ok()
+    }
+
+    /// Transport statistics (RTT, congestion window, losses), for diagnostics.
+    #[must_use]
+    pub fn stats(&self) -> quinn::ConnectionStats {
+        self.shared.conn.stats()
     }
 
     /// Closes the connection.

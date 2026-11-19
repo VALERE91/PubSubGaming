@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use pubsub_server::{Config, Server};
@@ -58,28 +59,47 @@ fn load(args: Args) -> Result<Config, String> {
     Ok(config)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let server = match load(Args::parse()).and_then(|c| Server::bind(c).map_err(|e| e.to_string()))
-    {
+    let config = match load(Args::parse()) {
+        Ok(c) => c,
+        Err(e) => {
+            error!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(config.worker_count())
+        .enable_all()
+        .build();
+    match runtime {
+        Ok(rt) => rt.block_on(serve(config)),
+        Err(e) => {
+            error!("starting runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(config: Config) -> ExitCode {
+    let server = match Server::bind(config) {
         Ok(s) => s,
         Err(e) => {
             error!("{e}");
             return ExitCode::FAILURE;
         }
     };
-    let endpoint = server.endpoint().clone();
     tokio::select! {
         () = server.run() => {}
         _ = tokio::signal::ctrl_c() => info!("shutting down"),
     }
-    endpoint.close(0u8.into(), b"shutdown");
-    endpoint.wait_idle().await;
+    server.endpoint().close(0u8.into(), b"shutdown");
+    // Give clients a moment to receive the close; do not wait on unresponsive peers.
+    let _ = tokio::time::timeout(Duration::from_secs(3), server.endpoint().wait_idle()).await;
     ExitCode::SUCCESS
 }
 

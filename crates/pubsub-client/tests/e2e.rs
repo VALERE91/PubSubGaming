@@ -24,7 +24,7 @@ fn broker() -> (SocketAddr, CertificateDer<'static>) {
     config.relevancy.tick_hz = 100;
     let server = Server::bind(config).unwrap();
     let out = (server.local_addr().unwrap(), server.certificate().clone());
-    tokio::spawn(server.run());
+    tokio::spawn(async move { server.run().await });
     out
 }
 

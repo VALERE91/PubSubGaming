@@ -22,7 +22,17 @@ pub use pubsub_proto::{
 };
 /// Re-exported for [`Client::connect_on`].
 pub use quinn;
-use rustls::pki_types::CertificateDer;
+
+/// A client endpoint with enlarged UDP buffers, to share between clients with
+/// [`Client::connect_on`].
+///
+/// # Errors
+/// If the socket cannot be bound. Must be called inside a tokio runtime.
+pub fn endpoint(bind: SocketAddr, socket_buffer_bytes: usize) -> std::io::Result<quinn::Endpoint> {
+    pubsub_net::endpoint(bind, socket_buffer_bytes, None)
+}
+/// Certificate type for [`ClientConfig::with_pinned_cert`].
+pub use rustls::pki_types::CertificateDer;
 pub use sync::SyncClient;
 
 /// Connection settings.
@@ -50,6 +60,11 @@ pub struct ClientConfig {
     pub keep_alive: Duration,
     /// Idle timeout.
     pub idle_timeout: Duration,
+    /// UDP socket buffer size requested from the OS, for endpoints `connect` creates.
+    pub socket_buffer_bytes: usize,
+    /// How long the send task waits after a wakeup before draining (zero = yield once), so
+    /// several `publish` calls share packets.
+    pub send_linger: Duration,
 }
 
 impl ClientConfig {
@@ -68,6 +83,8 @@ impl ClientConfig {
             max_uni_streams: 1024,
             keep_alive: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(10),
+            socket_buffer_bytes: 2 << 20,
+            send_linger: Duration::ZERO,
         }
     }
 

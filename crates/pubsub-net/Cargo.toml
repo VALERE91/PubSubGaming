@@ -13,6 +13,7 @@ workspace = true
 pubsub-proto.workspace = true
 bytes.workspace = true
 quinn.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

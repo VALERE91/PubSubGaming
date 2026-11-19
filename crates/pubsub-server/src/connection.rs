@@ -111,8 +111,9 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
         let _ = state.relevancy.send(RelCmd::AddPlayer(id));
     }
     let p = peer.clone();
+    let linger = std::time::Duration::from_micros(state.config.send_linger_us);
     tokio::spawn(
-        async move { pubsub_net::send_loop(p.conn.clone(), &p.outbox, send).await }
+        async move { pubsub_net::send_loop(p.conn.clone(), &p.outbox, send, linger).await }
             .in_current_span(),
     );
     Ok((peer, recv, frames, session))
