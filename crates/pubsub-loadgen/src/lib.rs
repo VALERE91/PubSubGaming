@@ -307,7 +307,7 @@ async fn connect_players(
         let control = control.clone();
         connecting.spawn(async move {
             let _permit = gate.acquire_owned().await?;
-            let player = Client::connect_on(&endpoint, cfg).await?;
+            let mut player = Client::connect_on(&endpoint, cfg).await?;
             let name = TopicName::new(format!("input/{}", player.id().0))?;
             let topic = control
                 .create_topic(name, Reliability::Reliable, None)
@@ -318,6 +318,13 @@ async fn connect_players(
                     topic,
                 })
                 .await?;
+            // The Ok reaches `control` before the player's TopicDiscovered may: wait for it, or
+            // the first publishes fail with UnknownTopic.
+            while player.topic(topic).is_none() {
+                if player.next_event().await.is_none() {
+                    break;
+                }
+            }
             Ok::<_, Error>((player, topic))
         });
     }

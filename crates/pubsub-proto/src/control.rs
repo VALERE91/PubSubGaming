@@ -203,6 +203,19 @@ pub enum ServerMessage {
         /// Human-readable detail, for logs. At most [`MAX_REASON_LEN`] bytes.
         reason: String,
     },
+    /// A client connected (sent to dedicated servers only). A dedicated server also gets one per
+    /// already-connected client right after its `Welcome`.
+    ClientConnected {
+        /// The client.
+        client: ClientId,
+        /// Its role.
+        role: Role,
+    },
+    /// A client disconnected (sent to dedicated servers only).
+    ClientDisconnected {
+        /// The client.
+        client: ClientId,
+    },
 }
 
 // Type ids. Each direction has its own number space.
@@ -222,6 +235,8 @@ mod id {
     pub(super) const TOPIC_DISCOVERED: u64 = 3;
     pub(super) const TOPIC_LOST: u64 = 4;
     pub(super) const ERROR: u64 = 5;
+    pub(super) const CLIENT_CONNECTED: u64 = 6;
+    pub(super) const CLIENT_DISCONNECTED: u64 = 7;
 }
 
 /// Max length of [`ServerMessage::Error`] reasons. Longer reasons are truncated on encode.
@@ -421,6 +436,13 @@ impl ServerMessage {
                 varint::put(b, code.0.into());
                 put_str(b, truncate(reason, MAX_REASON_LEN));
             }),
+            Self::ClientConnected { client, role } => frame(buf, id::CLIENT_CONNECTED, |b| {
+                put_client(b, *client);
+                role.encode(b);
+            }),
+            Self::ClientDisconnected { client } => {
+                frame(buf, id::CLIENT_DISCONNECTED, |b| put_client(b, *client));
+            }
         }
     }
 
@@ -453,6 +475,13 @@ impl ServerMessage {
                 request: get_request(b)?,
                 code: ErrorCode(varint::get_u32(b, "error code")?),
                 reason: get_str(b, MAX_REASON_LEN)?,
+            },
+            id::CLIENT_CONNECTED => Self::ClientConnected {
+                client: ClientId::decode(b)?,
+                role: Role::decode(b)?,
+            },
+            id::CLIENT_DISCONNECTED => Self::ClientDisconnected {
+                client: ClientId::decode(b)?,
             },
             ty => return Err(DecodeError::UnknownMessageType(ty)),
         };
