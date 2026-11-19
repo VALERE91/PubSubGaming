@@ -110,10 +110,22 @@ impl Client {
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let mut endpoint = quinn::Endpoint::client(bind)?;
-        endpoint.set_default_client_config(quic_config(&config)?);
+        let endpoint = quinn::Endpoint::client(bind)?;
+        Self::connect_on(&endpoint, config).await
+    }
+
+    /// Like [`connect`](Self::connect), on an existing endpoint: many clients can share one
+    /// UDP socket (load generators, bots, servers holding several connections).
+    ///
+    /// # Errors
+    /// See [`connect`](Self::connect).
+    pub async fn connect_on(
+        endpoint: &quinn::Endpoint,
+        config: ClientConfig,
+    ) -> Result<Self, Error> {
+        let endpoint = endpoint.clone();
         let conn = endpoint
-            .connect(config.server, &config.server_name)?
+            .connect_with(quic_config(&config)?, config.server, &config.server_name)?
             .await?;
         let (mut send, mut recv) = conn.open_bi().await?;
 

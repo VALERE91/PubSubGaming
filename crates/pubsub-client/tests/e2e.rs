@@ -306,3 +306,29 @@ fn sync_client_game_loop() {
     };
     assert_eq!(&payload[..], b"frame");
 }
+
+#[tokio::test]
+async fn clients_can_share_an_endpoint() {
+    let b = broker();
+    let endpoint = pubsub_client::quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let server = Client::connect_on(&endpoint, config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut player = Client::connect_on(&endpoint, config(&b, Role::Player))
+        .await
+        .unwrap();
+    let topic = server
+        .create_topic(name("shared"), Reliability::Reliable, None)
+        .await
+        .unwrap();
+    server
+        .call(Request::SubscribeClient {
+            client: player.id(),
+            topic,
+        })
+        .await
+        .unwrap();
+    discovered(&mut player, topic).await;
+    server.publish(topic, &b"same socket"[..]).unwrap();
+    assert_eq!(&message(&mut player).await.payload[..], b"same socket");
+}

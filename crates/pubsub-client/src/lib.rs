@@ -20,6 +20,8 @@ pub use pubsub_proto::{
     ClientId, ErrorCode, Message, Position, Reliability, Request, RequestId, Role, SessionError,
     TopicAlias, TopicFilter, TopicInfo, TopicName, WorldPlacement,
 };
+/// Re-exported for [`Client::connect_on`].
+pub use quinn;
 use rustls::pki_types::CertificateDer;
 pub use sync::SyncClient;
 
