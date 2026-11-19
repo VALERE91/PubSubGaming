@@ -1,0 +1,327 @@
+//! Protocol value types and their wire encoding.
+
+use std::fmt;
+
+use bytes::{Buf, BufMut};
+
+use crate::{DecodeError, TopicError, varint};
+
+/// Maximum length of a topic name or filter, in bytes.
+pub const MAX_TOPIC_LEN: usize = 255;
+
+/// Broker-assigned client identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClientId(pub u32);
+
+/// Broker-assigned topic alias, used on the wire instead of the topic name.
+/// Unique per broker and never reused while the topic exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TopicAlias(pub u32);
+
+/// What kind of peer registered with the broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// Game client. Cannot subscribe itself; the relevancy service or a dedicated server does.
+    Player,
+    /// Authoritative game server. Fully trusted.
+    DedicatedServer,
+}
+
+/// Delivery mode of a topic, fixed at creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reliability {
+    /// QUIC datagrams: may be lost, may arrive out of order.
+    Unreliable,
+    /// One QUIC uni stream per (peer, topic): reliable and ordered within the topic.
+    Reliable,
+}
+
+/// A point in a world. Topics in different worlds are never relevant to each other.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Position {
+    /// World or map identifier.
+    pub world: u32,
+    /// X coordinate.
+    pub x: f32,
+    /// Y coordinate.
+    pub y: f32,
+    /// Z coordinate.
+    pub z: f32,
+}
+
+/// Where a world-based topic lives and how far it is relevant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldPlacement {
+    /// Topic position.
+    pub position: Position,
+    /// Relevancy radius. Finite and strictly positive.
+    pub radius: f32,
+}
+
+/// A validated, wildcard-free topic name: `/`-separated, non-empty segments, at most
+/// [`MAX_TOPIC_LEN`] bytes, no `+` or `#`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TopicName(String);
+
+/// A validated subscription filter: like a [`TopicName`], but a whole segment may be `+`
+/// (exactly one level) and the last segment may be `#` (any number of remaining levels).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TopicFilter(String);
+
+fn validate(s: &str, allow_wildcards: bool) -> Result<(), TopicError> {
+    if s.is_empty() {
+        return Err(TopicError::Empty);
+    }
+    if s.len() > MAX_TOPIC_LEN {
+        return Err(TopicError::TooLong);
+    }
+    let mut segments = s.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        match seg {
+            "" => return Err(TopicError::EmptySegment),
+            "+" if allow_wildcards => {}
+            "#" if allow_wildcards => {
+                if segments.peek().is_some() {
+                    return Err(TopicError::HashNotLast);
+                }
+            }
+            _ if seg.contains(['+', '#']) => return Err(TopicError::MisplacedWildcard),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+impl TopicName {
+    /// Validates `name`.
+    ///
+    /// # Errors
+    /// If `name` breaks a naming rule.
+    pub fn new(name: impl Into<String>) -> Result<Self, TopicError> {
+        let name = name.into();
+        validate(&name, false)?;
+        Ok(Self(name))
+    }
+
+    /// The name as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TopicFilter {
+    /// Validates `filter`.
+    ///
+    /// # Errors
+    /// If `filter` breaks a naming or wildcard rule.
+    pub fn new(filter: impl Into<String>) -> Result<Self, TopicError> {
+        let filter = filter.into();
+        validate(&filter, true)?;
+        Ok(Self(filter))
+    }
+
+    /// The filter as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TopicName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for TopicFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+// ---- wire helpers (crate-internal) ----
+
+pub(crate) fn put_str(buf: &mut impl BufMut, s: &str) {
+    varint::put(buf, s.len() as u64);
+    buf.put_slice(s.as_bytes());
+}
+
+pub(crate) fn get_str(buf: &mut impl Buf, max: usize) -> Result<String, DecodeError> {
+    let len = varint::get_len(buf, max)?;
+    let mut bytes = vec![0; len];
+    buf.copy_to_slice(&mut bytes);
+    String::from_utf8(bytes).map_err(|_| DecodeError::InvalidUtf8)
+}
+
+impl TopicName {
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        Ok(Self::new(get_str(buf, MAX_TOPIC_LEN)?)?)
+    }
+}
+
+impl TopicFilter {
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        Ok(Self::new(get_str(buf, MAX_TOPIC_LEN)?)?)
+    }
+}
+
+impl ClientId {
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        varint::get_u32(buf, "client id").map(Self)
+    }
+}
+
+impl TopicAlias {
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        varint::get_u32(buf, "topic alias").map(Self)
+    }
+}
+
+impl Role {
+    pub(crate) fn encode(self, buf: &mut impl BufMut) {
+        buf.put_u8(match self {
+            Self::Player => 0,
+            Self::DedicatedServer => 1,
+        });
+    }
+
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        match get_u8(buf)? {
+            0 => Ok(Self::Player),
+            1 => Ok(Self::DedicatedServer),
+            v => Err(DecodeError::InvalidValue {
+                what: "role",
+                value: v.into(),
+            }),
+        }
+    }
+}
+
+impl Reliability {
+    pub(crate) fn encode(self, buf: &mut impl BufMut) {
+        buf.put_u8(match self {
+            Self::Unreliable => 0,
+            Self::Reliable => 1,
+        });
+    }
+
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        match get_u8(buf)? {
+            0 => Ok(Self::Unreliable),
+            1 => Ok(Self::Reliable),
+            v => Err(DecodeError::InvalidValue {
+                what: "reliability",
+                value: v.into(),
+            }),
+        }
+    }
+}
+
+impl Position {
+    pub(crate) fn encode(&self, buf: &mut impl BufMut) {
+        varint::put(buf, self.world.into());
+        buf.put_f32_le(self.x);
+        buf.put_f32_le(self.y);
+        buf.put_f32_le(self.z);
+    }
+
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        let world = varint::get_u32(buf, "world id")?;
+        if buf.remaining() < 12 {
+            return Err(DecodeError::UnexpectedEnd);
+        }
+        let (x, y, z) = (buf.get_f32_le(), buf.get_f32_le(), buf.get_f32_le());
+        // Trust boundary: NaN or infinity would poison every distance computation in relevancy.
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            return Err(DecodeError::InvalidFloat("position"));
+        }
+        Ok(Self { world, x, y, z })
+    }
+}
+
+impl WorldPlacement {
+    pub(crate) fn encode(&self, buf: &mut impl BufMut) {
+        self.position.encode(buf);
+        buf.put_f32_le(self.radius);
+    }
+
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        let position = Position::decode(buf)?;
+        if buf.remaining() < 4 {
+            return Err(DecodeError::UnexpectedEnd);
+        }
+        let radius = buf.get_f32_le();
+        if !(radius.is_finite() && radius > 0.0) {
+            return Err(DecodeError::InvalidFloat("radius"));
+        }
+        Ok(Self { position, radius })
+    }
+}
+
+pub(crate) fn get_u8(buf: &mut impl Buf) -> Result<u8, DecodeError> {
+    if buf.has_remaining() {
+        Ok(buf.get_u8())
+    } else {
+        Err(DecodeError::UnexpectedEnd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_name_rules() {
+        assert!(TopicName::new("world/zone3/npc42").is_ok());
+        assert!(TopicName::new("chat").is_ok());
+        assert_eq!(TopicName::new(""), Err(TopicError::Empty));
+        assert_eq!(TopicName::new("a//b"), Err(TopicError::EmptySegment));
+        assert_eq!(TopicName::new("/a"), Err(TopicError::EmptySegment));
+        assert_eq!(TopicName::new("a/"), Err(TopicError::EmptySegment));
+        assert_eq!(TopicName::new("a/+"), Err(TopicError::MisplacedWildcard));
+        assert_eq!(TopicName::new("a/#"), Err(TopicError::MisplacedWildcard));
+        assert_eq!(TopicName::new("a".repeat(256)), Err(TopicError::TooLong));
+        assert!(TopicName::new("a".repeat(255)).is_ok());
+    }
+
+    #[test]
+    fn topic_filter_rules() {
+        for ok in ["a/b", "a/+/c", "+", "#", "a/#", "+/+/#"] {
+            assert!(TopicFilter::new(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(TopicFilter::new("a/#/b"), Err(TopicError::HashNotLast));
+        assert_eq!(TopicFilter::new("a+/b"), Err(TopicError::MisplacedWildcard));
+        assert_eq!(TopicFilter::new("a/b#"), Err(TopicError::MisplacedWildcard));
+        assert_eq!(TopicFilter::new("a//#"), Err(TopicError::EmptySegment));
+    }
+
+    #[test]
+    fn rejects_non_finite_position_and_bad_radius() {
+        let p = Position {
+            world: 1,
+            x: f32::NAN,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut b = Vec::new();
+        p.encode(&mut b);
+        assert_eq!(
+            Position::decode(&mut &b[..]),
+            Err(DecodeError::InvalidFloat("position"))
+        );
+
+        for radius in [0.0, -1.0, f32::INFINITY] {
+            let w = WorldPlacement {
+                position: Position { x: 0.0, ..p },
+                radius,
+            };
+            let mut b = Vec::new();
+            w.encode(&mut b);
+            assert_eq!(
+                WorldPlacement::decode(&mut &b[..]),
+                Err(DecodeError::InvalidFloat("radius"))
+            );
+        }
+    }
+}
