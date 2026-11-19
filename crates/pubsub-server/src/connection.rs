@@ -1,0 +1,352 @@
+//! One task per connection: handshake on the control stream, then a read loop over control
+//! frames, datagrams and incoming topic streams. Parsing happens here, in parallel across
+//! connections (tokio work-stealing); decoded messages go straight to the owning shard.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use pubsub_proto::{
+    ClientId, ClientMessage, DecodeError, ErrorCode, FrameReader, Input, PositionUpdate,
+    Reliability, Request, RequestId, Role, ServerMessage, ServerSession, TopicAlias,
+    TopicStreamReader, read_datagram,
+};
+use tokio::io::AsyncReadExt;
+use tracing::{Instrument, debug, info};
+
+use crate::peer::{Peer, send_loop};
+use crate::registry::Created;
+use crate::relevancy::{PosCmd, RelCmd};
+use crate::server::State;
+use crate::shard::ShardCmd;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_CHUNK: usize = 16 * 1024;
+
+/// Why a connection ends early.
+#[derive(Debug)]
+enum End {
+    /// Close with this code.
+    Close(ErrorCode, &'static str),
+    /// The peer or the network closed it.
+    Gone,
+}
+
+impl From<DecodeError> for End {
+    fn from(_: DecodeError) -> Self {
+        Self::Close(ErrorCode::PROTOCOL_VIOLATION, "malformed message")
+    }
+}
+
+pub(crate) async fn handle(state: Arc<State>, incoming: quinn::Incoming) {
+    let conn = match incoming.await {
+        Ok(c) => c,
+        Err(e) => {
+            debug!("handshake failed: {e}");
+            return;
+        }
+    };
+    let peer = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&state, &conn)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(End::Close(code, reason))) => return conn.close(code.0.into(), reason.as_bytes()),
+        Ok(Err(End::Gone)) => return,
+        Err(_) => return conn.close(ErrorCode::PROTOCOL_VIOLATION.0.into(), b"handshake timeout"),
+    };
+    let (peer, recv, frames, session) = peer;
+    let id = peer.id;
+    info!(client = id.0, role = ?peer.role, "connected");
+    match serve(&state, &peer, recv, frames, session).await {
+        End::Close(code, reason) => peer.close(code, reason),
+        End::Gone => {}
+    }
+    // Cleanup: every structure holding this client forgets it.
+    state.remove_peer(id);
+    state.registry.lock().await.remove_client(id);
+    let _ = state.relevancy.send(RelCmd::RemoveClient(id));
+    state.shards.remove_client(id).await;
+    info!(client = id.0, "disconnected");
+}
+
+type Established = (Arc<Peer>, quinn::RecvStream, FrameReader, ServerSession);
+
+async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Established, End> {
+    let (mut send, mut recv) = conn.accept_bi().await.map_err(|_| End::Gone)?;
+    let mut frames = FrameReader::new(state.limits.max_control_frame_len());
+    let mut session = ServerSession::new();
+    let body = loop {
+        if let Some(body) = frames.next_frame()? {
+            break body;
+        }
+        read(&mut recv, frames.buffer_mut()).await?;
+    };
+    let msg = ClientMessage::decode(body, &state.limits)?;
+    let input = session
+        .handle(msg)
+        .map_err(|e| End::Close(e.code, e.reason))?;
+    let Input::Hello { role, token } = input else {
+        return Err(End::Close(ErrorCode::PROTOCOL_VIOLATION, "expected hello"));
+    };
+    if !state.authorize(role, &token) {
+        let mut buf = bytes::BytesMut::new();
+        session.reject().encode(&mut buf);
+        let _ = send.write_all(&buf).await;
+        return Err(End::Close(ErrorCode::AUTH_FAILED, "authentication failed"));
+    }
+    let id = state.next_client();
+    let peer = Arc::new(Peer::new(
+        id,
+        role,
+        conn.clone(),
+        state.config.max_outbox_bytes,
+    ));
+    peer.outbox.push_control(session.accept(id));
+    state.add_peer(peer.clone());
+    if role == Role::Player {
+        let _ = state.relevancy.send(RelCmd::AddPlayer(id));
+    }
+    tokio::spawn(send_loop(peer.clone(), send).in_current_span());
+    Ok((peer, recv, frames, session))
+}
+
+/// Reads more bytes into `buf`. End of stream or a reset means the peer is gone.
+async fn read(recv: &mut quinn::RecvStream, buf: &mut bytes::BytesMut) -> Result<(), End> {
+    buf.reserve(READ_CHUNK);
+    match recv.read_buf(buf).await {
+        Ok(0) | Err(_) => Err(End::Gone),
+        Ok(_) => Ok(()),
+    }
+}
+
+async fn serve(
+    state: &Arc<State>,
+    peer: &Arc<Peer>,
+    mut recv: quinn::RecvStream,
+    mut frames: FrameReader,
+    mut session: ServerSession,
+) -> End {
+    loop {
+        // Every branch is cancel-safe: losing the race never loses data.
+        let step = tokio::select! {
+            r = read(&mut recv, frames.buffer_mut()) => match r {
+                Ok(()) => control(state, peer, &mut frames, &mut session).await,
+                Err(e) => Err(e),
+            },
+            d = peer.conn.read_datagram() => match d {
+                Ok(d) => datagram(state, peer, d),
+                Err(_) => Err(End::Gone),
+            },
+            s = peer.conn.accept_uni() => match s {
+                Ok(s) => {
+                    tokio::spawn(topic_stream(state.clone(), peer.clone(), s).in_current_span());
+                    Ok(())
+                }
+                Err(_) => Err(End::Gone),
+            },
+        };
+        if let Err(end) = step {
+            return end;
+        }
+    }
+}
+
+async fn control(
+    state: &State,
+    peer: &Arc<Peer>,
+    frames: &mut FrameReader,
+    session: &mut ServerSession,
+) -> Result<(), End> {
+    while let Some(body) = frames.next_frame()? {
+        let msg = ClientMessage::decode(body, &state.limits)?;
+        match session.handle(msg) {
+            Ok(Input::Request { id, request }) => {
+                let reply = request_reply(state, peer, id, request).await;
+                peer.outbox.push_control(reply);
+            }
+            Ok(Input::Hello { .. }) => unreachable!("session only yields hello once"),
+            Err(e) if e.fatal() => return Err(End::Close(e.code, e.reason)),
+            Err(e) => peer.outbox.push_control(e.to_message()),
+        }
+    }
+    Ok(())
+}
+
+fn datagram(state: &State, peer: &Peer, d: Bytes) -> Result<(), End> {
+    for msg in read_datagram(d, false) {
+        let msg = msg?;
+        if msg.topic == TopicAlias::POSITIONS {
+            if peer.role != Role::DedicatedServer {
+                debug!(client = peer.id.0, "position update from a player dropped");
+                continue;
+            }
+            let update = PositionUpdate::decode(msg.payload)?;
+            // Positions are state: if the relevancy task is behind, dropping is fine.
+            let _ = state.positions.try_send(PosCmd {
+                sender: peer.id,
+                update,
+            });
+            continue;
+        }
+        // Unreliable: never wait for a busy shard, drop instead.
+        let _ = state.shards.of(msg.topic).try_send(ShardCmd::Publish {
+            topic: msg.topic,
+            channel: Reliability::Unreliable,
+            from: peer.id,
+            role: peer.role,
+            payload: msg.payload,
+        });
+    }
+    Ok(())
+}
+
+async fn topic_stream(state: Arc<State>, peer: Arc<Peer>, mut recv: quinn::RecvStream) {
+    let mut reader = TopicStreamReader::new(state.limits.max_payload_len, false);
+    loop {
+        if read(&mut recv, reader.buffer_mut()).await.is_err() {
+            return;
+        }
+        loop {
+            match reader.next_message() {
+                Ok(Some(msg)) => {
+                    // Reliable: wait for the shard. This backpressures only this stream, and
+                    // QUIC flow control pushes back on the publisher.
+                    state
+                        .shards
+                        .send(
+                            msg.topic,
+                            ShardCmd::Publish {
+                                topic: msg.topic,
+                                channel: Reliability::Reliable,
+                                from: peer.id,
+                                role: peer.role,
+                                payload: msg.payload,
+                            },
+                        )
+                        .await;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    return peer.close(ErrorCode::PROTOCOL_VIOLATION, "malformed topic stream");
+                }
+            }
+        }
+    }
+}
+
+fn error(id: RequestId, code: ErrorCode, reason: &str) -> ServerMessage {
+    ServerMessage::error(Some(id), code, reason)
+}
+
+/// Executes one permitted request and returns the reply to send.
+async fn request_reply(
+    state: &State,
+    peer: &Arc<Peer>,
+    id: RequestId,
+    request: Request,
+) -> ServerMessage {
+    let ok = ServerMessage::Ok { request: id };
+    match request {
+        Request::CreateTopic {
+            name,
+            reliability,
+            world,
+        } => {
+            let mut reg = state.registry.lock().await;
+            let topic = match reg.create(&name, reliability, world.is_some()) {
+                Created::Existing(topic) => topic,
+                Created::Mismatch => {
+                    return error(id, ErrorCode::TOPIC_MISMATCH, "existing topic differs");
+                }
+                Created::New(topic) => {
+                    let cmd = ShardCmd::Create {
+                        topic,
+                        name: name.clone(),
+                        reliability,
+                    };
+                    state.shards.send(topic, cmd).await;
+                    if let Some(p) = world {
+                        let _ = state.relevancy.send(RelCmd::WorldTopic(topic, p));
+                    }
+                    for c in reg.filter_subscribers(&name) {
+                        if let Some(peer) = state.peer(c) {
+                            state
+                                .shards
+                                .send(topic, ShardCmd::Subscribe { topic, peer })
+                                .await;
+                        }
+                    }
+                    topic
+                }
+            };
+            ServerMessage::TopicCreated { request: id, topic }
+        }
+        Request::DeleteTopic { topic } => {
+            let mut reg = state.registry.lock().await;
+            if reg.delete(topic).is_none() {
+                return error(id, ErrorCode::UNKNOWN_TOPIC, "unknown topic");
+            }
+            state.shards.send(topic, ShardCmd::Delete { topic }).await;
+            let _ = state.relevancy.send(RelCmd::RemoveTopic(topic));
+            ok
+        }
+        Request::SubscribeClient { client, topic }
+        | Request::UnsubscribeClient { client, topic } => {
+            let subscribe = matches!(request, Request::SubscribeClient { .. });
+            if let Err(reply) = check_player(state, id, client) {
+                return reply;
+            }
+            if state.registry.lock().await.get(topic).is_none() {
+                return error(id, ErrorCode::UNKNOWN_TOPIC, "unknown topic");
+            }
+            let cmd = if subscribe {
+                RelCmd::Subscribe(client, topic)
+            } else {
+                RelCmd::Unsubscribe(client, topic)
+            };
+            let _ = state.relevancy.send(cmd);
+            ok
+        }
+        Request::ClearClientPosition { client } => {
+            if let Err(reply) = check_player(state, id, client) {
+                return reply;
+            }
+            let _ = state.relevancy.send(RelCmd::Clear(client));
+            ok
+        }
+        Request::Subscribe { filter } => {
+            let mut reg = state.registry.lock().await;
+            for topic in reg.add_filter(peer.id, filter) {
+                let cmd = ShardCmd::Subscribe {
+                    topic,
+                    peer: peer.clone(),
+                };
+                state.shards.send(topic, cmd).await;
+            }
+            ok
+        }
+        Request::Unsubscribe { filter } => {
+            let mut reg = state.registry.lock().await;
+            for topic in reg.remove_filter(peer.id, &filter) {
+                let cmd = ShardCmd::Unsubscribe {
+                    topic,
+                    client: peer.id,
+                };
+                state.shards.send(topic, cmd).await;
+            }
+            ok
+        }
+    }
+}
+
+/// Player-targeted requests: the target must be a connected player. Dedicated servers manage
+/// their own subscriptions with filters, so relevancy and filters never fight over one.
+fn check_player(state: &State, id: RequestId, client: ClientId) -> Result<(), ServerMessage> {
+    match state.peer(client) {
+        None => Err(error(id, ErrorCode::UNKNOWN_CLIENT, "unknown client")),
+        Some(p) if p.role != Role::Player => Err(error(
+            id,
+            ErrorCode::NOT_PERMITTED,
+            "target is not a player",
+        )),
+        Some(_) => Ok(()),
+    }
+}
