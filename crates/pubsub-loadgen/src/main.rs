@@ -1,0 +1,144 @@
+//! `pubsub-loadgen`: runs the MMO-like scenario against a broker and prints latency and
+//! throughput. Run it on the broker host (latency uses one clock).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::Parser;
+use pubsub_client::CertificateDer;
+use pubsub_loadgen::{Scenario, run};
+
+/// Load generator for the gaming PubSub broker.
+#[derive(Debug, Parser)]
+#[command(version)]
+struct Args {
+    /// Broker address.
+    #[arg(long, default_value = "127.0.0.1:4433")]
+    server: SocketAddr,
+    /// Broker certificate (DER), e.g. written by `pubsub-server --dev --dev-cert-out`.
+    #[arg(long)]
+    cert: PathBuf,
+    /// Dedicated-server token (must be in the broker's `server_tokens`).
+    #[arg(long, default_value = "secret")]
+    token: String,
+    /// Simulated players.
+    #[arg(long, default_value_t = 1000)]
+    players: usize,
+    /// World topics.
+    #[arg(long, default_value_t = 500)]
+    topics: usize,
+    /// World edge length.
+    #[arg(long, default_value_t = 1000.0)]
+    world_size: f32,
+    /// Topic relevancy radius.
+    #[arg(long, default_value_t = 100.0)]
+    radius: f32,
+    /// Player speed (units per second).
+    #[arg(long, default_value_t = 10.0)]
+    speed: f32,
+    /// World topic publish rate (Hz).
+    #[arg(long, default_value_t = 20)]
+    world_hz: u32,
+    /// Position update rate (Hz).
+    #[arg(long, default_value_t = 10)]
+    position_hz: u32,
+    /// Player input rate (Hz).
+    #[arg(long, default_value_t = 30)]
+    input_hz: u32,
+    /// Payload size (bytes, >= 8).
+    #[arg(long, default_value_t = 64)]
+    payload: usize,
+    /// Measured seconds.
+    #[arg(long, default_value_t = 20)]
+    duration: u64,
+    /// Warmup seconds before measuring.
+    #[arg(long, default_value_t = 3)]
+    warmup: u64,
+    /// UDP sockets shared by the players.
+    #[arg(long, default_value_t = 16)]
+    endpoints: usize,
+    /// Concurrent handshakes while connecting.
+    #[arg(long, default_value_t = 200)]
+    connect_concurrency: usize,
+    /// Broker process id, to report its CPU usage next to ours.
+    #[arg(long)]
+    broker_pid: Option<u32>,
+}
+
+/// CPU usage of a process as reported by `ps` (percent of one core; may exceed 100).
+fn cpu(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "%cpu=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let a = Args::parse();
+    let cert = match std::fs::read(&a.cert) {
+        Ok(der) => CertificateDer::from(der),
+        Err(e) => {
+            eprintln!("reading {}: {e}", a.cert.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let scenario = Scenario {
+        server: a.server,
+        cert,
+        token: a.token.into_bytes().into(),
+        players: a.players,
+        topics: a.topics,
+        world_size: a.world_size,
+        radius: a.radius,
+        speed: a.speed,
+        world_hz: a.world_hz,
+        position_hz: a.position_hz,
+        input_hz: a.input_hz,
+        payload: a.payload,
+        duration: Duration::from_secs(a.duration),
+        warmup: Duration::from_secs(a.warmup),
+        endpoints: a.endpoints,
+        connect_concurrency: a.connect_concurrency,
+    };
+    eprintln!(
+        "{} players, {} topics, world {} r {}, {} s (+{} s warmup)",
+        a.players, a.topics, a.world_size, a.radius, a.duration, a.warmup
+    );
+    // Sample CPU near the end of the run, while the load is still on.
+    let sampler = a.broker_pid.map(|pid| {
+        let at = Duration::from_secs(a.warmup + a.duration.saturating_sub(1).max(1));
+        tokio::spawn(async move {
+            tokio::time::sleep(at).await;
+            (cpu(std::process::id()), cpu(pid))
+        })
+    });
+    match run(scenario).await {
+        Ok(report) => {
+            println!("{}", report.summary());
+            match sampler {
+                Some(s) => {
+                    if let Ok((ours, broker)) = s.await {
+                        println!(
+                            "cpu (ps, % of one core): loadgen {}   broker {}",
+                            ours.unwrap_or_default(),
+                            broker.unwrap_or_default()
+                        );
+                    }
+                }
+                None => println!(
+                    "cpu (ps, % of one core): loadgen {}",
+                    cpu(std::process::id()).unwrap_or_default()
+                ),
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("scenario failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

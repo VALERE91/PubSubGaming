@@ -9,3 +9,26 @@ A PubSub broker for games, built on QUIC ([quinn](https://github.com/quinn-rs/qu
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+## Running
+
+```sh
+# Broker with a self-signed localhost certificate written for clients to pin.
+cargo run --release -p pubsub-server -- --dev --dev-cert-out cert.der
+# Or with a config file (every field optional, see crates/pubsub-server/src/config.rs).
+cargo run --release -p pubsub-server -- --config broker.toml
+```
+
+## Load testing
+
+`pubsub-loadgen` runs an MMO-like scenario (players random-walking in a world, world topics
+published by a dedicated server, per-player reliable input topics) and reports end-to-end
+latency percentiles. Run it on the broker host: latency uses one clock.
+
+```sh
+# broker.toml must list the token in server_tokens = ["secret"]
+cargo run --release -p pubsub-loadgen -- --cert cert.der --players 1000 --broker-pid <pid>
+```
+
+Micro-benchmarks: `cargo bench -p pubsub-proto --bench codec`, `-p pubsub-net --bench outbox`,
+`-p pubsub-relevancy --bench grid`.
