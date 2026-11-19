@@ -23,6 +23,7 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 rcgen = "0.14"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 rustls-platform-verifier = "0.7"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 clap = { version = "4.6", features = ["derive"] }
