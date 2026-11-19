@@ -10,6 +10,7 @@ use pubsub_proto::{ClientId, Reliability, Role, ServerMessage, TopicAlias, Topic
 use tokio::sync::mpsc;
 use tracing::trace;
 
+use crate::metrics::Metrics;
 use crate::peer::Peer;
 
 /// Commands a shard executes, in order.
@@ -50,12 +51,12 @@ pub(crate) struct Shards(Vec<mpsc::Sender<ShardCmd>>);
 
 impl Shards {
     /// Spawns `n` shard tasks with `capacity`-deep inboxes.
-    pub(crate) fn spawn(n: usize, capacity: usize) -> Self {
+    pub(crate) fn spawn(n: usize, capacity: usize, metrics: &Arc<Metrics>) -> Self {
         Self(
             (0..n)
                 .map(|_| {
                     let (tx, rx) = mpsc::channel(capacity);
-                    tokio::spawn(run(rx));
+                    tokio::spawn(run(rx, metrics.clone()));
                     tx
                 })
                 .collect(),
@@ -89,15 +90,20 @@ struct Topic {
     retained: Option<(ClientId, Bytes)>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shard {
+    metrics: Arc<Metrics>,
     topics: HashMap<TopicAlias, Topic>,
     /// Reverse index so a disconnect costs O(its subscriptions), not O(topics).
     by_client: HashMap<ClientId, HashSet<TopicAlias>>,
 }
 
-async fn run(mut rx: mpsc::Receiver<ShardCmd>) {
-    let mut shard = Shard::default();
+async fn run(mut rx: mpsc::Receiver<ShardCmd>, metrics: Arc<Metrics>) {
+    let mut shard = Shard {
+        metrics,
+        topics: HashMap::new(),
+        by_client: HashMap::new(),
+    };
     let mut cmds = Vec::with_capacity(256);
     while rx.recv_many(&mut cmds, 256).await > 0 {
         for cmd in cmds.drain(..) {
@@ -153,8 +159,9 @@ impl Shard {
                 });
                 if let Some((publisher, payload)) = &t.retained
                     && *publisher != peer.id
+                    && peer.send_data(t.reliability, topic, *publisher, payload.clone())
                 {
-                    peer.send_data(t.reliability, topic, *publisher, payload.clone());
+                    Metrics::add(&self.metrics.kicks, 1);
                 }
                 self.by_client.entry(peer.id).or_default().insert(topic);
                 t.subscribers.insert(peer.id, peer);
@@ -187,13 +194,14 @@ impl Shard {
         role: Role,
         payload: Bytes,
     ) {
+        let m = &self.metrics;
         let Some(t) = self.topics.get_mut(&topic) else {
             trace!(topic = topic.0, "publish to unknown topic dropped");
-            return;
+            return Metrics::add(&m.dropped, 1);
         };
         if t.reliability != channel {
             trace!(topic = topic.0, "publish on the wrong channel dropped");
-            return;
+            return Metrics::add(&m.dropped, 1);
         }
         // Players may only publish to topics they are subscribed to.
         if role == Role::Player && !t.subscribers.contains_key(&from) {
@@ -202,13 +210,17 @@ impl Shard {
                 client = from.0,
                 "unsubscribed player publish dropped"
             );
-            return;
+            return Metrics::add(&m.dropped, 1);
         }
+        let (mut sent, mut kicks) = (0, 0);
         for (id, peer) in &t.subscribers {
             if *id != from {
-                peer.send_data(t.reliability, topic, from, payload.clone());
+                sent += 1;
+                kicks += u64::from(peer.send_data(t.reliability, topic, from, payload.clone()));
             }
         }
+        Metrics::add(&m.msgs_out, sent);
+        Metrics::add(&m.kicks, kicks);
         t.retained = Some((from, payload));
     }
 }

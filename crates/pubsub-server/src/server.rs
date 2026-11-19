@@ -11,6 +11,7 @@ use rustls::pki_types::CertificateDer;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{Instrument, info, info_span};
 
+use crate::metrics::Metrics;
 use crate::peer::Peer;
 use crate::registry::Registry;
 use crate::relevancy::{PosCmd, RelCmd};
@@ -32,6 +33,7 @@ pub(crate) struct State {
     pub(crate) shards: Shards,
     pub(crate) relevancy: mpsc::UnboundedSender<RelCmd>,
     pub(crate) positions: mpsc::Sender<PosCmd>,
+    pub(crate) metrics: Arc<Metrics>,
     last_client: AtomicU32,
 }
 
@@ -116,9 +118,15 @@ impl Server {
         let (rel_tx, rel_rx) = mpsc::unbounded_channel();
         let (pos_tx, pos_rx) = mpsc::channel(POSITION_INBOX);
         let tick = config.tick();
+        let metrics = Arc::new(Metrics::default());
+        if config.metrics_interval_secs > 0 {
+            let every = std::time::Duration::from_secs(config.metrics_interval_secs);
+            tokio::spawn(crate::metrics::log(metrics.clone(), every));
+        }
         let state = Arc::new(State {
             limits: config.limits(),
-            shards: Shards::spawn(config.shard_count(), SHARD_INBOX),
+            shards: Shards::spawn(config.shard_count(), SHARD_INBOX, &metrics),
+            metrics,
             config,
             registry: Mutex::new(Registry::new()),
             peers: RwLock::default(),

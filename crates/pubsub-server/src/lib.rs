@@ -8,6 +8,7 @@
 
 mod config;
 mod connection;
+mod metrics;
 mod peer;
 mod registry;
 mod relevancy;

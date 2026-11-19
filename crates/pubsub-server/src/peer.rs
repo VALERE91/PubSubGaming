@@ -24,23 +24,25 @@ impl Peer {
 
     /// Queues a message published by `from`. Dedicated servers get the publisher id on the
     /// wire. Unreliable values are conflated per (topic, publisher). Disconnects the peer if its
-    /// reliable backlog overflows.
+    /// reliable backlog overflows; returns true if this call did the kick.
     pub(crate) fn send_data(
         &self,
         reliability: Reliability,
         topic: TopicAlias,
         from: ClientId,
         payload: Bytes,
-    ) {
+    ) -> bool {
         let data = Data {
             topic,
             publisher: (self.role == Role::DedicatedServer).then_some(from),
             key: from.0.into(),
             payload,
         };
-        if self.outbox.push_data(reliability, data).is_err() {
-            self.close(ErrorCode::SLOW_CONSUMER, "slow consumer");
+        if self.outbox.push_data(reliability, data).is_ok() || self.conn.close_reason().is_some() {
+            return false;
         }
+        self.close(ErrorCode::SLOW_CONSUMER, "slow consumer");
+        true
     }
 
     pub(crate) fn close(&self, code: ErrorCode, reason: &str) {

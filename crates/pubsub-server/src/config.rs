@@ -30,6 +30,8 @@ pub struct Config {
     pub max_uni_streams: u32,
     /// Idle timeout, in milliseconds. Clients send keepalives well within it.
     pub idle_timeout_ms: u64,
+    /// Seconds between metrics log lines; 0 disables them.
+    pub metrics_interval_secs: u64,
     /// Relevancy settings.
     pub relevancy: RelevancyConfig,
 }
@@ -73,6 +75,7 @@ impl Default for Config {
             max_connections: 15_000,
             max_uni_streams: 1024,
             idle_timeout_ms: 10_000,
+            metrics_interval_secs: 10,
             relevancy: RelevancyConfig::default(),
         }
     }
