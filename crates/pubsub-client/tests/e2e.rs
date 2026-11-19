@@ -1,0 +1,308 @@
+//! Client library against a real in-process broker.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use pubsub_client::{
+    Client, ClientConfig, ClientEvent, Error, ErrorCode, Position, PublishError, Reliability,
+    Reply, Request, Role, SyncClient, TopicAlias, TopicFilter, TopicName, WorldPlacement,
+};
+use pubsub_server::{Config, Server};
+use rustls::pki_types::CertificateDer;
+use tokio::time::timeout;
+
+const T: Duration = Duration::from_secs(5);
+const TOKEN: &[u8] = b"secret";
+
+fn broker() -> (SocketAddr, CertificateDer<'static>) {
+    let mut config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        server_tokens: vec!["secret".into()],
+        ..Config::default()
+    };
+    config.tls.dev = true;
+    config.relevancy.tick_hz = 100;
+    let server = Server::bind(config).unwrap();
+    let out = (server.local_addr().unwrap(), server.certificate().clone());
+    tokio::spawn(server.run());
+    out
+}
+
+fn config(b: &(SocketAddr, CertificateDer<'static>), role: Role) -> ClientConfig {
+    ClientConfig::new(b.0, "localhost", role)
+        .with_pinned_cert(b.1.clone())
+        .with_token(if role == Role::DedicatedServer {
+            TOKEN
+        } else {
+            b""
+        })
+}
+
+fn name(s: &str) -> TopicName {
+    TopicName::new(s).unwrap()
+}
+
+async fn next(c: &mut Client) -> ClientEvent {
+    timeout(T, c.next_event())
+        .await
+        .expect("timed out")
+        .expect("events ended")
+}
+
+async fn until(c: &mut Client, pred: impl Fn(&ClientEvent) -> bool) -> ClientEvent {
+    loop {
+        let e = next(c).await;
+        if pred(&e) {
+            return e;
+        }
+    }
+}
+
+async fn message(c: &mut Client) -> pubsub_client::Message {
+    match until(c, |e| matches!(e, ClientEvent::Message(_))).await {
+        ClientEvent::Message(m) => m,
+        _ => unreachable!(),
+    }
+}
+
+async fn discovered(c: &mut Client, topic: TopicAlias) {
+    until(
+        c,
+        |e| matches!(e, ClientEvent::TopicDiscovered { topic: t, .. } if *t == topic),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bad_token_is_rejected() {
+    let b = broker();
+    let err = Client::connect(config(&b, Role::DedicatedServer).with_token("nope"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Rejected {
+                code: ErrorCode::AUTH_FAILED,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn publish_both_channels_both_directions() {
+    let b = broker();
+    let server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut player = Client::connect(config(&b, Role::Player)).await.unwrap();
+
+    let chat = server
+        .create_topic(name("chat"), Reliability::Reliable, None)
+        .await
+        .unwrap();
+    let state = server
+        .create_topic(name("state"), Reliability::Unreliable, None)
+        .await
+        .unwrap();
+    for topic in [chat, state] {
+        let req = Request::SubscribeClient {
+            client: player.id(),
+            topic,
+        };
+        assert_eq!(server.call(req).await.unwrap(), Reply::Ok);
+        discovered(&mut player, topic).await;
+    }
+    assert_eq!(
+        player.topic(chat).unwrap().reliability,
+        Reliability::Reliable
+    );
+
+    // The server publishes without being subscribed (it created the topics).
+    server.publish(chat, &b"hello"[..]).unwrap();
+    server.publish(state, &b"pos"[..]).unwrap();
+    let mut got = [message(&mut player).await, message(&mut player).await];
+    got.sort_by_key(|m| m.topic);
+    assert_eq!(
+        (&got[0].payload[..], &got[1].payload[..]),
+        (&b"hello"[..], &b"pos"[..])
+    );
+    assert!(got.iter().all(|m| m.publisher.is_none()));
+
+    // The player answers on a subscribed topic; the server sees the publisher via a filter.
+    let mut server = server;
+    let filter = TopicFilter::new("chat").unwrap();
+    server.call(Request::Subscribe { filter }).await.unwrap();
+    discovered(&mut server, chat).await;
+    player.publish(chat, &b"hi back"[..]).unwrap();
+    let m = message(&mut server).await;
+    assert_eq!(
+        (&m.payload[..], m.publisher),
+        (&b"hi back"[..], Some(player.id()))
+    );
+}
+
+#[tokio::test]
+async fn local_errors() {
+    let b = broker();
+    let server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let player = Client::connect(config(&b, Role::Player)).await.unwrap();
+
+    assert_eq!(
+        player.publish(TopicAlias(42), &b"x"[..]),
+        Err(PublishError::UnknownTopic(TopicAlias(42)))
+    );
+    assert!(matches!(
+        player.call(Request::DeleteTopic { topic: TopicAlias(1) }).await,
+        Err(Error::Session(e)) if e.code == ErrorCode::NOT_PERMITTED
+    ));
+    assert!(player.set_client_position(player.id(), pos(0.0)).is_err());
+
+    let state = server
+        .create_topic(name("s"), Reliability::Unreliable, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        server.publish(state, vec![0u8; 5000]),
+        Err(PublishError::PayloadTooLarge { len: 5000, .. })
+    ));
+    // Broker-side refusal comes back as Error::Request.
+    assert!(matches!(
+        server
+            .call(Request::DeleteTopic {
+                topic: TopicAlias(999)
+            })
+            .await,
+        Err(Error::Request {
+            code: ErrorCode::UNKNOWN_TOPIC,
+            ..
+        })
+    ));
+}
+
+fn pos(x: f32) -> Position {
+    Position {
+        world: 0,
+        x,
+        y: 0.0,
+        z: 0.0,
+    }
+}
+
+#[tokio::test]
+async fn positions_drive_relevancy() {
+    let b = broker();
+    let server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut player = Client::connect(config(&b, Role::Player)).await.unwrap();
+    let placement = WorldPlacement {
+        position: pos(0.0),
+        radius: 10.0,
+    };
+    let zone = server
+        .create_topic(name("zone"), Reliability::Unreliable, Some(placement))
+        .await
+        .unwrap();
+    server.set_client_position(player.id(), pos(3.0)).unwrap();
+    discovered(&mut player, zone).await;
+    // Moving the topic away (not the player) also ends relevancy.
+    let far = WorldPlacement {
+        position: pos(500.0),
+        radius: 10.0,
+    };
+    server.set_topic_placement(zone, far).unwrap();
+    assert_eq!(
+        next(&mut player).await,
+        ClientEvent::TopicLost { topic: zone }
+    );
+}
+
+#[tokio::test]
+async fn disconnect_is_reported() {
+    let b = broker();
+    let server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut player = Client::connect(config(&b, Role::Player)).await.unwrap();
+    let flood = server
+        .create_topic(name("f"), Reliability::Reliable, None)
+        .await
+        .unwrap();
+    server
+        .call(Request::SubscribeClient {
+            client: player.id(),
+            topic: flood,
+        })
+        .await
+        .unwrap();
+    discovered(&mut player, flood).await;
+    drop(server);
+    // Our own close is reported too, with no broker code.
+    player.close();
+    assert!(matches!(
+        until(&mut player, |e| matches!(
+            e,
+            ClientEvent::Disconnected { .. }
+        ))
+        .await,
+        ClientEvent::Disconnected {
+            code: Some(ErrorCode(0)) | None,
+            ..
+        }
+    ));
+    assert_eq!(timeout(T, player.next_event()).await.unwrap(), None);
+}
+
+#[test]
+fn sync_client_game_loop() {
+    // The broker runs on its own runtime; the SyncClients bring theirs.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let b = {
+        let _guard = rt.enter();
+        broker()
+    };
+    let server = SyncClient::connect(config(&b, Role::DedicatedServer), 1).unwrap();
+    let mut player = SyncClient::connect(config(&b, Role::Player), 1).unwrap();
+
+    let topic = server
+        .create_topic(name("tick"), Reliability::Reliable, None)
+        .unwrap();
+    server
+        .call(Request::SubscribeClient {
+            client: player.id(),
+            topic,
+        })
+        .unwrap();
+
+    let mut events = Vec::new();
+    let mut published = false;
+    let deadline = std::time::Instant::now() + T;
+    // A frame loop: poll, react, publish.
+    let payload = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out: {events:?}"
+        );
+        player.poll_events(&mut events);
+        if !published
+            && events
+                .iter()
+                .any(|e| matches!(e, ClientEvent::TopicDiscovered { .. }))
+        {
+            server.publish(topic, &b"frame"[..]).unwrap();
+            published = true;
+        }
+        if let Some(ClientEvent::Message(m)) =
+            events.iter().find(|e| matches!(e, ClientEvent::Message(_)))
+        {
+            break m.payload.clone();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(&payload[..], b"frame");
+}

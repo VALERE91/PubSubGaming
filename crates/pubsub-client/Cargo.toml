@@ -8,3 +8,18 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+pubsub-proto.workspace = true
+pubsub-net.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pubsub-server.workspace = true
+rustls.workspace = true
