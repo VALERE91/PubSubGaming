@@ -26,8 +26,11 @@ pub struct Config {
     pub max_outbox_bytes: usize,
     /// Max concurrent connections. Extra connection attempts are refused.
     pub max_connections: usize,
-    /// Max reliable topic streams a client may have open at once.
+    /// Max reliable topic streams a player may have open at once.
     pub max_uni_streams: u32,
+    /// Max reliable topic streams a dedicated server may have open at once. Servers publish to
+    /// one stream per reliable topic, often one per player (e.g. per-player state).
+    pub server_max_uni_streams: u32,
     /// Idle timeout, in milliseconds. Clients send keepalives well within it.
     pub idle_timeout_ms: u64,
     /// Microseconds a client's send task waits after a wakeup before draining, so messages
@@ -86,6 +89,7 @@ impl Default for Config {
             max_outbox_bytes: 1 << 20,
             max_connections: 15_000,
             max_uni_streams: 1024,
+            server_max_uni_streams: 1 << 16,
             idle_timeout_ms: 10_000,
             socket_buffer_bytes: 8 << 20,
             send_linger_us: 1000,

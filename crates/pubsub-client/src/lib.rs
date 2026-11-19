@@ -54,7 +54,9 @@ pub struct ClientConfig {
     pub max_payload_len: usize,
     /// Events buffered before the library stops reading (streams wait, datagrams drop).
     pub event_capacity: usize,
-    /// Reliable topic streams the broker may open toward us at once.
+    /// Reliable topic streams the broker may open toward us at once (one per subscribed
+    /// reliable topic). Defaults to 1024 for players, 65536 for dedicated servers, which often
+    /// subscribe to one topic per player (e.g. `input/#`).
     pub max_uni_streams: u32,
     /// Keepalive interval; must be well below the idle timeout.
     pub keep_alive: Duration,
@@ -80,7 +82,11 @@ impl ClientConfig {
             max_outbox_bytes: 4 << 20,
             max_payload_len: 1 << 20,
             event_capacity: 64 * 1024,
-            max_uni_streams: 1024,
+            max_uni_streams: if role == Role::DedicatedServer {
+                1 << 16
+            } else {
+                1024
+            },
             keep_alive: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(10),
             socket_buffer_bytes: 2 << 20,

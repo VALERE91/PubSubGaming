@@ -98,6 +98,9 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
         let _ = send.write_all(&buf).await;
         return Err(End::Close(ErrorCode::AUTH_FAILED, "authentication failed"));
     }
+    if role == Role::DedicatedServer {
+        conn.set_max_concurrent_uni_streams(state.config.server_max_uni_streams.into());
+    }
     let id = state.next_client();
     let peer = Arc::new(Peer::new(
         id,

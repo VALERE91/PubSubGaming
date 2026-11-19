@@ -363,3 +363,40 @@ async fn servers_see_presence() {
         ClientEvent::ClientDisconnected { client: id }
     );
 }
+
+#[tokio::test]
+async fn servers_exceed_the_player_stream_cap() {
+    // More reliable topics than a player's 1024-stream cap, in both directions: one server
+    // publishes on each (server -> broker streams), another receives them all through a filter
+    // (broker -> server streams).
+    const N: usize = 1100;
+    let b = broker();
+    let publisher = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut receiver = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    receiver
+        .call(Request::Subscribe {
+            filter: TopicFilter::new("many/#").unwrap(),
+        })
+        .await
+        .unwrap();
+    // Over the cap, the send loop used to block on open_uni forever, stalling control too.
+    let run = async {
+        for i in 0..N {
+            let t = publisher
+                .create_topic(name(&format!("many/{i}")), Reliability::Reliable, None)
+                .await
+                .unwrap();
+            publisher.publish(t, &b"x"[..]).unwrap();
+        }
+        for _ in 0..N {
+            message(&mut receiver).await;
+        }
+    };
+    timeout(Duration::from_secs(30), run)
+        .await
+        .expect("stalled at the stream cap");
+}
