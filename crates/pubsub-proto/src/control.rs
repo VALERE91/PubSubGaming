@@ -153,6 +153,12 @@ pub enum Request {
         /// The exact filter used to subscribe.
         filter: TopicFilter,
     },
+    /// Remove a player from relevancy (loading screen, spectator...): it loses every topic
+    /// relevancy gave it. Explicit subscriptions stay.
+    ClearClientPosition {
+        /// Player to remove.
+        client: ClientId,
+    },
 }
 
 impl Request {
@@ -230,6 +236,7 @@ mod id {
     pub(super) const UNSUBSCRIBE_CLIENT: u64 = 6;
     pub(super) const SUBSCRIBE: u64 = 7;
     pub(super) const UNSUBSCRIBE: u64 = 8;
+    pub(super) const CLEAR_CLIENT_POSITION: u64 = 9;
 
     pub(super) const WELCOME: u64 = 0;
     pub(super) const TOPIC_CREATED: u64 = 1;
@@ -309,6 +316,7 @@ impl ClientMessage {
             Request::UnsubscribeClient { .. } => id::UNSUBSCRIBE_CLIENT,
             Request::Subscribe { .. } => id::SUBSCRIBE,
             Request::Unsubscribe { .. } => id::UNSUBSCRIBE,
+            Request::ClearClientPosition { .. } => id::CLEAR_CLIENT_POSITION,
         };
         frame(buf, ty, |b| {
             put_request(b, id);
@@ -345,6 +353,7 @@ impl ClientMessage {
                 Request::Subscribe { filter } | Request::Unsubscribe { filter } => {
                     put_str(b, filter.as_str());
                 }
+                Request::ClearClientPosition { client } => put_client(b, *client),
             }
         });
     }
@@ -371,7 +380,7 @@ impl ClientMessage {
             };
             return finish(&body, msg);
         }
-        if !(id::CREATE_TOPIC..=id::UNSUBSCRIBE).contains(&ty) {
+        if !(id::CREATE_TOPIC..=id::CLEAR_CLIENT_POSITION).contains(&ty) {
             return Err(DecodeError::UnknownMessageType(ty));
         }
         let id = get_required_request(b)?;
@@ -412,8 +421,11 @@ impl ClientMessage {
             id::SUBSCRIBE => Request::Subscribe {
                 filter: TopicFilter::decode(b)?,
             },
-            _ => Request::Unsubscribe {
+            id::UNSUBSCRIBE => Request::Unsubscribe {
                 filter: TopicFilter::decode(b)?,
+            },
+            _ => Request::ClearClientPosition {
+                client: ClientId::decode(b)?,
             },
         };
         finish(&body, Self::Request { id, request })
@@ -659,6 +671,7 @@ mod tests {
                     .prop_map(|(client, topic)| Request::UnsubscribeClient { client, topic }),
                 filter().prop_map(|filter| Request::Subscribe { filter }),
                 filter().prop_map(|filter| Request::Unsubscribe { filter }),
+                client().prop_map(|client| Request::ClearClientPosition { client }),
             ]
         }
 

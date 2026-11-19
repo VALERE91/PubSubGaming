@@ -120,6 +120,10 @@ dependencies = [
 [[package]]
 name = "pubsub-relevancy"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "pubsub-proto",
+]
 
 [[package]]
 name = "pubsub-server"
