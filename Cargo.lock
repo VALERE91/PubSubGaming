@@ -827,6 +827,7 @@ dependencies = [
  "criterion",
  "pubsub-proto",
  "quinn",
+ "quinn-udp",
  "socket2",
  "tokio",
  "tracing",
