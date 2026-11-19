@@ -18,6 +18,11 @@ pub struct ClientId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TopicAlias(pub u32);
 
+impl TopicAlias {
+    /// Reserved: datagram entries carrying [`crate::PositionUpdate`]s. Never assigned to a topic.
+    pub const POSITIONS: Self = Self(0);
+}
+
 /// What kind of peer registered with the broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {

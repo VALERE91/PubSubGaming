@@ -15,6 +15,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = ClientMessage::decode(bytes.clone(), &limits);
     let _ = ServerMessage::decode(bytes.clone());
     let with_publisher = data.len() % 2 == 0;
+    let _ = pubsub_proto::PositionUpdate::decode(bytes.clone());
     for _ in read_datagram(bytes, with_publisher) {}
 
     // Stream readers, fed in chunks whose size comes from the first byte.

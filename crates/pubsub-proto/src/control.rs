@@ -12,7 +12,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::types::{get_str, get_u8, put_str};
 use crate::{
-    ClientId, DecodeError, Limits, Position, Reliability, Role, TopicAlias, TopicFilter, TopicName,
+    ClientId, DecodeError, Limits, Reliability, Role, TopicAlias, TopicFilter, TopicName,
     WorldPlacement, varint,
 };
 
@@ -40,15 +40,13 @@ impl ErrorCode {
     pub const UNKNOWN_CLIENT: Self = Self(6);
     /// `CreateTopic` for an existing name with a different reliability or world-basedness.
     pub const TOPIC_MISMATCH: Self = Self(7);
-    /// `MoveTopic` on a topic that is not world-based.
-    pub const NOT_WORLD_TOPIC: Self = Self(8);
     /// The client could not keep up with its reliable traffic and is disconnected. Fatal.
-    pub const SLOW_CONSUMER: Self = Self(9);
+    pub const SLOW_CONSUMER: Self = Self(8);
 
     /// True if the broker closes the connection after sending this error.
     #[must_use]
     pub const fn is_fatal(self) -> bool {
-        matches!(self.0, 1..=3 | 9)
+        matches!(self.0, 1..=3 | 8)
     }
 
     fn name(self) -> Option<&'static str> {
@@ -60,7 +58,6 @@ impl ErrorCode {
             Self::UNKNOWN_TOPIC => "unknown topic",
             Self::UNKNOWN_CLIENT => "unknown client",
             Self::TOPIC_MISMATCH => "topic mismatch",
-            Self::NOT_WORLD_TOPIC => "not a world topic",
             Self::SLOW_CONSUMER => "slow consumer",
             _ => return None,
         })
@@ -115,20 +112,6 @@ pub enum Request {
         /// Topic to delete.
         topic: TopicAlias,
     },
-    /// Move a world-based topic or change its radius. Not acknowledged (high frequency).
-    MoveTopic {
-        /// Topic to move.
-        topic: TopicAlias,
-        /// New placement.
-        placement: WorldPlacement,
-    },
-    /// Set a player's position, used by relevancy. Not acknowledged (high frequency).
-    SetClientPosition {
-        /// Player to move.
-        client: ClientId,
-        /// New position.
-        position: Position,
-    },
     /// Subscribe a player to a topic.
     SubscribeClient {
         /// Player to subscribe.
@@ -170,13 +153,10 @@ impl Request {
     }
 
     /// True if success is answered with [`ServerMessage::Ok`]. `CreateTopic` gets
-    /// `TopicCreated` instead; high-frequency updates only report failures.
+    /// `TopicCreated` instead.
     #[must_use]
     pub fn expects_ok(&self) -> bool {
-        !matches!(
-            self,
-            Self::CreateTopic { .. } | Self::MoveTopic { .. } | Self::SetClientPosition { .. }
-        )
+        !matches!(self, Self::CreateTopic { .. })
     }
 }
 
@@ -230,13 +210,11 @@ mod id {
     pub(super) const HELLO: u64 = 0;
     pub(super) const CREATE_TOPIC: u64 = 1;
     pub(super) const DELETE_TOPIC: u64 = 2;
-    pub(super) const MOVE_TOPIC: u64 = 3;
-    pub(super) const SET_CLIENT_POSITION: u64 = 4;
-    pub(super) const SUBSCRIBE_CLIENT: u64 = 5;
-    pub(super) const UNSUBSCRIBE_CLIENT: u64 = 6;
-    pub(super) const SUBSCRIBE: u64 = 7;
-    pub(super) const UNSUBSCRIBE: u64 = 8;
-    pub(super) const CLEAR_CLIENT_POSITION: u64 = 9;
+    pub(super) const SUBSCRIBE_CLIENT: u64 = 3;
+    pub(super) const UNSUBSCRIBE_CLIENT: u64 = 4;
+    pub(super) const SUBSCRIBE: u64 = 5;
+    pub(super) const UNSUBSCRIBE: u64 = 6;
+    pub(super) const CLEAR_CLIENT_POSITION: u64 = 7;
 
     pub(super) const WELCOME: u64 = 0;
     pub(super) const TOPIC_CREATED: u64 = 1;
@@ -310,8 +288,6 @@ impl ClientMessage {
         let ty = match request {
             Request::CreateTopic { .. } => id::CREATE_TOPIC,
             Request::DeleteTopic { .. } => id::DELETE_TOPIC,
-            Request::MoveTopic { .. } => id::MOVE_TOPIC,
-            Request::SetClientPosition { .. } => id::SET_CLIENT_POSITION,
             Request::SubscribeClient { .. } => id::SUBSCRIBE_CLIENT,
             Request::UnsubscribeClient { .. } => id::UNSUBSCRIBE_CLIENT,
             Request::Subscribe { .. } => id::SUBSCRIBE,
@@ -337,14 +313,6 @@ impl ClientMessage {
                     }
                 }
                 Request::DeleteTopic { topic } => put_alias(b, *topic),
-                Request::MoveTopic { topic, placement } => {
-                    put_alias(b, *topic);
-                    placement.encode(b);
-                }
-                Request::SetClientPosition { client, position } => {
-                    put_client(b, *client);
-                    position.encode(b);
-                }
                 Request::SubscribeClient { client, topic }
                 | Request::UnsubscribeClient { client, topic } => {
                     put_client(b, *client);
@@ -401,14 +369,6 @@ impl ClientMessage {
             },
             id::DELETE_TOPIC => Request::DeleteTopic {
                 topic: TopicAlias::decode(b)?,
-            },
-            id::MOVE_TOPIC => Request::MoveTopic {
-                topic: TopicAlias::decode(b)?,
-                placement: WorldPlacement::decode(b)?,
-            },
-            id::SET_CLIENT_POSITION => Request::SetClientPosition {
-                client: ClientId::decode(b)?,
-                position: Position::decode(b)?,
             },
             id::SUBSCRIBE_CLIENT => Request::SubscribeClient {
                 client: ClientId::decode(b)?,
@@ -523,7 +483,7 @@ fn truncate(s: &str, max: usize) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::FrameReader;
 
@@ -605,6 +565,7 @@ mod tests {
 
     pub(crate) mod strategies {
         use super::*;
+        use crate::Position;
         use proptest::prelude::*;
 
         fn name() -> impl Strategy<Value = TopicName> {
@@ -617,11 +578,11 @@ mod tests {
             })
         }
 
-        fn alias() -> impl Strategy<Value = TopicAlias> {
+        pub(crate) fn alias() -> impl Strategy<Value = TopicAlias> {
             any::<u32>().prop_map(TopicAlias)
         }
 
-        fn client() -> impl Strategy<Value = ClientId> {
+        pub(crate) fn client() -> impl Strategy<Value = ClientId> {
             any::<u32>().prop_map(ClientId)
         }
 
@@ -633,7 +594,7 @@ mod tests {
             -1.0e6f32..1.0e6
         }
 
-        fn position() -> impl Strategy<Value = Position> {
+        pub(crate) fn position() -> impl Strategy<Value = Position> {
             (any::<u32>(), coord(), coord(), coord()).prop_map(|(world, x, y, z)| Position {
                 world,
                 x,
@@ -642,7 +603,7 @@ mod tests {
             })
         }
 
-        fn placement() -> impl Strategy<Value = WorldPlacement> {
+        pub(crate) fn placement() -> impl Strategy<Value = WorldPlacement> {
             (position(), 0.001f32..1.0e5)
                 .prop_map(|(position, radius)| WorldPlacement { position, radius })
         }
@@ -661,10 +622,6 @@ mod tests {
                     }
                 ),
                 alias().prop_map(|topic| Request::DeleteTopic { topic }),
-                (alias(), placement())
-                    .prop_map(|(topic, placement)| Request::MoveTopic { topic, placement }),
-                (client(), position())
-                    .prop_map(|(client, position)| Request::SetClientPosition { client, position }),
                 (client(), alias())
                     .prop_map(|(client, topic)| Request::SubscribeClient { client, topic }),
                 (client(), alias())

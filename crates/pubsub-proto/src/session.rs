@@ -10,8 +10,9 @@ use std::num::NonZeroU32;
 use bytes::Bytes;
 
 use crate::{
-    ClientId, ClientMessage, ErrorCode, PROTOCOL_VERSION, Reliability, Request, RequestId, Role,
-    ServerMessage, TopicAlias, TopicName,
+    ClientId, ClientMessage, Entity, ErrorCode, PROTOCOL_VERSION, Position, PositionSeq,
+    PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage, TopicAlias, TopicName,
+    WorldPlacement,
 };
 
 /// A control-stream error. If [`fatal`](Self::fatal), close the connection with `code`.
@@ -259,6 +260,7 @@ pub struct ClientSession {
     last_id: u32,
     pending_creates: HashMap<RequestId, (TopicName, Reliability)>,
     topics: HashMap<TopicAlias, TopicInfo>,
+    positions: PositionSeq,
 }
 
 impl ClientSession {
@@ -271,6 +273,7 @@ impl ClientSession {
             last_id: 0,
             pending_creates: HashMap::new(),
             topics: HashMap::new(),
+            positions: PositionSeq::default(),
         }
     }
 
@@ -314,6 +317,7 @@ impl ClientSession {
             }
             Request::DeleteTopic { topic } => {
                 self.topics.remove(topic);
+                self.positions.forget(Entity::Topic(*topic));
             }
             _ => {}
         }
@@ -361,6 +365,13 @@ impl ClientSession {
     }
 
     fn handle_established(&mut self, msg: ServerMessage) -> Result<Event, SessionError> {
+        if let ServerMessage::TopicCreated { topic, .. }
+        | ServerMessage::TopicDiscovered { topic, .. }
+        | ServerMessage::TopicLost { topic } = &msg
+            && *topic == TopicAlias::POSITIONS
+        {
+            return Err(SessionError::violation("reserved topic alias"));
+        }
         Ok(match msg {
             ServerMessage::TopicCreated { request, topic } => {
                 let (name, reliability) = self
@@ -409,6 +420,54 @@ impl ClientSession {
                 unreachable!("handled by the caller")
             }
         })
+    }
+
+    /// Builds a player position update with the next sequence number. Send it with
+    /// [`crate::DatagramWriter::push_position`].
+    ///
+    /// # Errors
+    /// `NOT_PERMITTED` unless we are a dedicated server.
+    pub fn client_position(
+        &mut self,
+        client: ClientId,
+        position: Position,
+    ) -> Result<PositionUpdate, SessionError> {
+        self.check_positions()?;
+        Ok(PositionUpdate::Client {
+            client,
+            seq: self.positions.next(Entity::Client(client)),
+            position,
+        })
+    }
+
+    /// Builds a topic move/resize update with the next sequence number. Send it with
+    /// [`crate::DatagramWriter::push_position`].
+    ///
+    /// # Errors
+    /// `NOT_PERMITTED` unless we are a dedicated server.
+    pub fn topic_placement(
+        &mut self,
+        topic: TopicAlias,
+        placement: WorldPlacement,
+    ) -> Result<PositionUpdate, SessionError> {
+        self.check_positions()?;
+        Ok(PositionUpdate::Topic {
+            topic,
+            seq: self.positions.next(Entity::Topic(topic)),
+            placement,
+        })
+    }
+
+    fn check_positions(&self) -> Result<(), SessionError> {
+        if self.role == Role::DedicatedServer {
+            Ok(())
+        } else {
+            Err(SessionError::new(
+                None,
+                ErrorCode::NOT_PERMITTED,
+                "only dedicated servers send positions",
+            ))
+        }
     }
 
     /// A topic we can publish to: discovered, or created by us.
@@ -624,6 +683,36 @@ mod tests {
             .code,
             ErrorCode::PROTOCOL_VIOLATION
         );
+    }
+
+    #[test]
+    fn position_updates_are_sequenced_and_server_only() {
+        let mut c = ClientSession::new(Role::DedicatedServer);
+        let p = Position {
+            world: 0,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        let seqs: Vec<u16> = (0..2)
+            .map(|_| c.client_position(ClientId(4), p).unwrap().seq())
+            .collect();
+        assert_eq!(seqs, [0, 1]);
+        let e = ClientSession::new(Role::Player)
+            .client_position(ClientId(4), p)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NOT_PERMITTED);
+    }
+
+    #[test]
+    fn reserved_alias_from_broker_is_violation() {
+        let (mut c, _) = connect(Role::Player);
+        let e = c
+            .handle(ServerMessage::TopicLost {
+                topic: TopicAlias::POSITIONS,
+            })
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PROTOCOL_VIOLATION);
     }
 
     #[test]
