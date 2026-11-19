@@ -332,3 +332,34 @@ async fn clients_can_share_an_endpoint() {
     server.publish(topic, &b"same socket"[..]).unwrap();
     assert_eq!(&message(&mut player).await.payload[..], b"same socket");
 }
+
+#[tokio::test]
+async fn servers_see_presence() {
+    let b = broker();
+    let early = Client::connect(config(&b, Role::Player)).await.unwrap();
+    let mut server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    // Snapshot of who was already there.
+    assert_eq!(
+        next(&mut server).await,
+        ClientEvent::ClientConnected {
+            client: early.id(),
+            role: Role::Player
+        }
+    );
+    let late = Client::connect(config(&b, Role::Player)).await.unwrap();
+    assert_eq!(
+        next(&mut server).await,
+        ClientEvent::ClientConnected {
+            client: late.id(),
+            role: Role::Player
+        }
+    );
+    let id = late.id();
+    late.close();
+    assert_eq!(
+        next(&mut server).await,
+        ClientEvent::ClientDisconnected { client: id }
+    );
+}

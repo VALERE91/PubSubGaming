@@ -243,6 +243,18 @@ pub enum Event {
         /// Detail from the broker.
         reason: String,
     },
+    /// A client connected (dedicated servers only).
+    ClientConnected {
+        /// The client.
+        client: ClientId,
+        /// Its role.
+        role: Role,
+    },
+    /// A client disconnected (dedicated servers only).
+    ClientDisconnected {
+        /// The client.
+        client: ClientId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,7 +384,18 @@ impl ClientSession {
         {
             return Err(SessionError::violation("reserved topic alias"));
         }
+        if matches!(
+            msg,
+            ServerMessage::ClientConnected { .. } | ServerMessage::ClientDisconnected { .. }
+        ) && self.role != Role::DedicatedServer
+        {
+            return Err(SessionError::violation("presence sent to a player"));
+        }
         Ok(match msg {
+            ServerMessage::ClientConnected { client, role } => {
+                Event::ClientConnected { client, role }
+            }
+            ServerMessage::ClientDisconnected { client } => Event::ClientDisconnected { client },
             ServerMessage::TopicCreated { request, topic } => {
                 let (name, reliability) = self
                     .pending_creates
@@ -723,6 +746,27 @@ mod tests {
                 topic: TopicAlias(1)
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn presence_reaches_servers_only() {
+        let msg = ServerMessage::ClientConnected {
+            client: ClientId(9),
+            role: Role::Player,
+        };
+        let (mut c, _) = connect(Role::DedicatedServer);
+        assert_eq!(
+            c.handle(msg.clone()).unwrap(),
+            Event::ClientConnected {
+                client: ClientId(9),
+                role: Role::Player
+            }
+        );
+        let (mut p, _) = connect(Role::Player);
+        assert_eq!(
+            p.handle(msg).unwrap_err().code,
+            ErrorCode::PROTOCOL_VIOLATION
         );
     }
 }

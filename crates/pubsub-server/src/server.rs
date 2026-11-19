@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use pubsub_proto::{ClientId, Limits, Role};
+use pubsub_proto::{ClientId, Limits, Role, ServerMessage};
 use pubsub_relevancy::Relevancy;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::{Mutex, mpsc};
@@ -46,18 +46,38 @@ impl State {
             .cloned()
     }
 
+    /// Registers a peer and sends presence: the new peer to every dedicated server, and (if the
+    /// new peer is a dedicated server) a snapshot of everyone already connected. Done under the
+    /// write lock so no join or leave slips between the snapshot and the live events.
     pub(crate) fn add_peer(&self, peer: Arc<Peer>) {
-        self.peers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(peer.id, peer);
+        let mut peers = self.peers.write().unwrap_or_else(PoisonError::into_inner);
+        let joined = ServerMessage::ClientConnected {
+            client: peer.id,
+            role: peer.role,
+        };
+        for other in peers.values() {
+            if other.role == Role::DedicatedServer {
+                other.outbox.push_control(joined.clone());
+            }
+            if peer.role == Role::DedicatedServer {
+                peer.outbox.push_control(ServerMessage::ClientConnected {
+                    client: other.id,
+                    role: other.role,
+                });
+            }
+        }
+        peers.insert(peer.id, peer);
     }
 
     pub(crate) fn remove_peer(&self, id: ClientId) {
-        self.peers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        let mut peers = self.peers.write().unwrap_or_else(PoisonError::into_inner);
+        if peers.remove(&id).is_none() {
+            return;
+        }
+        let left = ServerMessage::ClientDisconnected { client: id };
+        for other in peers.values().filter(|p| p.role == Role::DedicatedServer) {
+            other.outbox.push_control(left.clone());
+        }
     }
 
     /// Next client id, never 0.

@@ -8,7 +8,7 @@ use bytes::{Bytes, BytesMut};
 use pubsub_net::{Data, Outbox};
 use pubsub_proto::{
     ClientId, ClientMessage, ClientSession, Entity, ErrorCode, Event, FrameReader, Message,
-    Position, PositionUpdate, Reliability, Request, RequestId, ServerMessage, TopicAlias,
+    Position, PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage, TopicAlias,
     TopicInfo, TopicName, TopicStreamReader, WorldPlacement, read_datagram, varint,
 };
 use quinn::crypto::rustls::QuicClientConfig;
@@ -48,6 +48,19 @@ pub enum ClientEvent {
     TopicLost {
         /// Alias.
         topic: TopicAlias,
+    },
+    /// A client connected (dedicated servers only). Right after connecting, a dedicated server
+    /// gets one per client already connected.
+    ClientConnected {
+        /// The client.
+        client: ClientId,
+        /// Its role.
+        role: Role,
+    },
+    /// A client disconnected (dedicated servers only).
+    ClientDisconnected {
+        /// The client.
+        client: ClientId,
     },
     /// Reply to a request sent with [`Client::send_request`].
     Reply {
@@ -434,6 +447,12 @@ async fn control_reader(
                             })
                     }
                     Ok(Event::TopicLost { topic }) => Some(ClientEvent::TopicLost { topic }),
+                    Ok(Event::ClientConnected { client, role }) => {
+                        Some(ClientEvent::ClientConnected { client, role })
+                    }
+                    Ok(Event::ClientDisconnected { client }) => {
+                        Some(ClientEvent::ClientDisconnected { client })
+                    }
                     Ok(Event::Ok { request }) => route(&shared, request, Ok(Reply::Ok)),
                     Ok(Event::TopicCreated { request, topic }) => {
                         route(&shared, request, Ok(Reply::TopicCreated(topic)))
