@@ -9,6 +9,8 @@
 //! when the topic was created or discovered.
 
 mod client;
+#[cfg(feature = "gns")]
+mod gns;
 mod sync;
 
 use std::net::SocketAddr;
@@ -35,11 +37,24 @@ pub fn endpoint(bind: SocketAddr, socket_buffer_bytes: usize) -> std::io::Result
 pub use rustls::pki_types::CertificateDer;
 pub use sync::SyncClient;
 
+/// How to reach the broker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Transport {
+    /// QUIC (TLS-authenticated). The default.
+    #[default]
+    Quic,
+    /// Valve `GameNetworkingSockets`, on the broker's GNS listener. Needs the `gns` cargo
+    /// feature. Encrypted but unauthenticated without Steam: benchmarks and trusted networks.
+    Gns,
+}
+
 /// Connection settings.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// Broker address.
+    /// Broker address (its GNS listen address with [`Transport::Gns`]).
     pub server: SocketAddr,
+    /// QUIC (default) or GNS. TLS, stream and socket settings below apply to QUIC only.
+    pub transport: Transport,
     /// TLS server name (must match the certificate).
     pub server_name: String,
     /// Role to register as.
@@ -75,6 +90,7 @@ impl ClientConfig {
     pub fn new(server: SocketAddr, server_name: impl Into<String>, role: Role) -> Self {
         Self {
             server,
+            transport: Transport::Quic,
             server_name: server_name.into(),
             role,
             token: Bytes::new(),
@@ -146,6 +162,9 @@ pub enum Error {
     /// The connection is closed.
     #[error("connection closed")]
     Closed,
+    /// `GameNetworkingSockets` setup or connection failure.
+    #[error("gns: {0}")]
+    Gns(String),
 }
 
 /// Why `publish` refused a message. Nothing was queued.

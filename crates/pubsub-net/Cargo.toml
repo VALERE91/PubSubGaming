@@ -24,6 +24,8 @@ quinn.workspace = true
 socket2 = { workspace = true, features = ["all"] }
 tokio.workspace = true
 tracing.workspace = true
+# Valve GameNetworkingSockets transport (builds GNS from C++: needs cmake, protobuf, OpenSSL).
+game-networking-sockets = { version = "0.3", optional = true }
 # Linux GSO/GRO and Windows USO/URO are on by default in quinn-udp; used directly only to report
 # what the host granted.
 quinn-udp = { version = "0.5", default-features = false }
@@ -36,6 +38,9 @@ libc = "0.2"
 # the broker's ceiling on macOS otherwise. Private Apple API: fine for servers and dev tools.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 quinn-udp = { version = "0.5", default-features = false, features = ["fast-apple-datapath"] }
+
+[features]
+gns = ["dep:game-networking-sockets"]
 
 [dev-dependencies]
 criterion.workspace = true

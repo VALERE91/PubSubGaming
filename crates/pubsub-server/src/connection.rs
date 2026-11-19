@@ -24,7 +24,7 @@ use crate::relevancy::{PosCmd, RelCmd};
 use crate::server::State;
 use crate::shard::ShardCmd;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Why a connection ends early.
@@ -75,7 +75,10 @@ pub(crate) async fn handle(state: Arc<State>, incoming: quinn::Incoming) {
         Err(_) => return link.close(ErrorCode::PROTOCOL_VIOLATION, "handshake timeout"),
     };
     let (peer, recv, frames, session) = peer;
-    if let Some((code, reason)) = serve(&state, &peer, recv, frames, session).await.close() {
+    if let Some((code, reason)) = serve(&state, &conn, &peer, recv, frames, session)
+        .await
+        .close()
+    {
         peer.close(code, reason);
     }
     cleanup(&state, peer.id).await;
@@ -188,12 +191,12 @@ async fn read(recv: &mut quinn::RecvStream, buf: &mut bytes::BytesMut) -> Result
 
 async fn serve(
     state: &Arc<State>,
+    conn: &quinn::Connection,
     peer: &Arc<Peer>,
     mut recv: quinn::RecvStream,
     mut frames: FrameReader,
     mut session: ServerSession,
 ) -> End {
-    let Link::Quic(conn) = &peer.link;
     loop {
         // Every branch is cancel-safe: losing the race never loses data.
         let step = tokio::select! {

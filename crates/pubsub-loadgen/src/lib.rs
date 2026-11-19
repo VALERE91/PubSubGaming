@@ -18,7 +18,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use hdrhistogram::Histogram;
 use pubsub_client::{
     CertificateDer, Client, ClientConfig, ClientEvent, ClientId, Position, Reliability, Request,
-    Role, TopicAlias, TopicFilter, TopicName, WorldPlacement,
+    Role, TopicAlias, TopicFilter, TopicName, Transport, WorldPlacement,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -26,10 +26,12 @@ use tokio::task::JoinSet;
 /// Scenario parameters.
 #[derive(Debug, Clone)]
 pub struct Scenario {
-    /// Broker address.
+    /// Broker address (its GNS listen address with [`Transport::Gns`]).
     pub server: SocketAddr,
-    /// Broker certificate to pin (DER, e.g. from `--dev-cert-out`).
-    pub cert: CertificateDer<'static>,
+    /// QUIC or GNS, for every client of the scenario.
+    pub transport: Transport,
+    /// Broker certificate to pin (DER, e.g. from `--dev-cert-out`); QUIC only.
+    pub cert: Option<CertificateDer<'static>>,
     /// Dedicated-server token.
     pub token: Bytes,
     /// Simulated players.
@@ -135,7 +137,11 @@ fn histogram() -> Histogram<u64> {
 }
 
 fn config(s: &Scenario, role: Role) -> ClientConfig {
-    let c = ClientConfig::new(s.server, "localhost", role).with_pinned_cert(s.cert.clone());
+    let mut c = ClientConfig::new(s.server, "localhost", role);
+    c.transport = s.transport;
+    if let Some(cert) = &s.cert {
+        c = c.with_pinned_cert(cert.clone());
+    }
     if role == Role::DedicatedServer {
         c.with_token(s.token.clone())
     } else {
@@ -297,6 +303,7 @@ async fn connect_players(
         .map(|_| pubsub_client::endpoint((std::net::Ipv4Addr::LOCALHOST, 0).into(), 8 << 20))
         .collect::<Result<Vec<_>, _>>()?;
     let gate = Arc::new(Semaphore::new(s.connect_concurrency.max(1)));
+    let s_transport = s.transport;
     let mut connecting = JoinSet::new();
     for i in 0..s.players {
         let (endpoint, cfg, gate) = (
@@ -307,7 +314,11 @@ async fn connect_players(
         let control = control.clone();
         connecting.spawn(async move {
             let _permit = gate.acquire_owned().await?;
-            let mut player = Client::connect_on(&endpoint, cfg).await?;
+            let mut player = match s_transport {
+                Transport::Quic => Client::connect_on(&endpoint, cfg).await?,
+                // GNS clients share one polling thread and GNS's own sockets.
+                Transport::Gns => Client::connect(cfg).await?,
+            };
             let name = TopicName::new(format!("input/{}", player.id().0))?;
             let topic = control
                 .create_topic(name, Reliability::Reliable, None)
@@ -363,7 +374,9 @@ async fn move_players(control: Arc<Client>, ids: Vec<ClientId>, s: Scenario, end
 }
 
 fn path_stats(c: &Client) -> String {
-    let st = c.stats();
+    let Some(st) = c.stats() else {
+        return "n/a (GNS)".into();
+    };
     format!(
         "rtt {:?}  cwnd {} B  lost {} pkts  congestion events {}  datagrams sent {}",
         st.path.rtt,

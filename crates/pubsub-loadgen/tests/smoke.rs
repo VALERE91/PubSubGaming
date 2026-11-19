@@ -21,7 +21,8 @@ async fn small_scenario_moves_data_on_every_path() {
 
     let report = run(Scenario {
         server: addr,
-        cert,
+        transport: pubsub_client::Transport::Quic,
+        cert: Some(cert),
         token: "secret".into(),
         players: 20,
         topics: 20,

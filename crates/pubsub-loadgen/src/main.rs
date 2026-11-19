@@ -7,19 +7,23 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use pubsub_client::CertificateDer;
+use pubsub_client::{CertificateDer, Transport};
 use pubsub_loadgen::{Scenario, run};
 
 /// Load generator for the gaming PubSub broker.
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Args {
-    /// Broker address.
+    /// Broker address (its `[gns] listen` address with `--transport gns`).
     #[arg(long, default_value = "127.0.0.1:4433")]
     server: SocketAddr,
-    /// Broker certificate (DER), e.g. written by `pubsub-server --dev --dev-cert-out`.
+    /// `quic`, or `gns` (needs the `gns` cargo feature and a broker GNS listener).
+    #[arg(long, default_value = "quic", value_parser = ["quic", "gns"])]
+    transport: String,
+    /// Broker certificate (DER), e.g. written by `pubsub-server --dev --dev-cert-out`. Required
+    /// with QUIC.
     #[arg(long)]
-    cert: PathBuf,
+    cert: Option<PathBuf>,
     /// Dedicated-server token (must be in the broker's `server_tokens`).
     #[arg(long, default_value = "secret")]
     token: String,
@@ -79,15 +83,28 @@ fn cpu(pid: u32) -> Option<String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let a = Args::parse();
-    let cert = match std::fs::read(&a.cert) {
-        Ok(der) => CertificateDer::from(der),
-        Err(e) => {
-            eprintln!("reading {}: {e}", a.cert.display());
+    let transport = if a.transport == "gns" {
+        Transport::Gns
+    } else {
+        Transport::Quic
+    };
+    let cert = match (&a.cert, transport) {
+        (Some(path), _) => match std::fs::read(path) {
+            Ok(der) => Some(CertificateDer::from(der)),
+            Err(e) => {
+                eprintln!("reading {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        (None, Transport::Gns) => None,
+        (None, Transport::Quic) => {
+            eprintln!("--cert is required with QUIC");
             return ExitCode::FAILURE;
         }
     };
     let scenario = Scenario {
         server: a.server,
+        transport,
         cert,
         token: a.token.into_bytes().into(),
         players: a.players,
@@ -105,8 +122,8 @@ async fn main() -> ExitCode {
         connect_concurrency: a.connect_concurrency,
     };
     eprintln!(
-        "{} players, {} topics, world {} r {}, {} s (+{} s warmup)",
-        a.players, a.topics, a.world_size, a.radius, a.duration, a.warmup
+        "{} players over {}, {} topics, world {} r {}, {} s (+{} s warmup)",
+        a.players, a.transport, a.topics, a.world_size, a.radius, a.duration, a.warmup
     );
     // Sample CPU near the end of the run, while the load is still on.
     let sampler = a.broker_pid.map(|pid| {

@@ -85,20 +85,48 @@ pub enum ClientEvent {
     },
 }
 
-type Pending = HashMap<RequestId, oneshot::Sender<Result<Reply, Error>>>;
+pub(crate) type Pending = HashMap<RequestId, oneshot::Sender<Result<Reply, Error>>>;
 
+/// The connection to the broker.
 #[derive(Debug)]
-struct Shared {
-    conn: quinn::Connection,
-    outbox: Outbox<ClientMessage>,
-    session: Mutex<ClientSession>,
-    pending: Mutex<Pending>,
-    max_payload_len: usize,
-    // Kept so the endpoint outlives the connection.
-    _endpoint: quinn::Endpoint,
+pub(crate) enum Link {
+    Quic {
+        conn: quinn::Connection,
+        // Kept so the endpoint outlives the connection.
+        _endpoint: quinn::Endpoint,
+    },
+    #[cfg(feature = "gns")]
+    Gns(crate::gns::GnsLink),
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+impl Link {
+    fn max_datagram_size(&self) -> Option<usize> {
+        match self {
+            Self::Quic { conn, .. } => conn.max_datagram_size(),
+            #[cfg(feature = "gns")]
+            Self::Gns(_) => Some(pubsub_net::gns::DATAGRAM_SIZE),
+        }
+    }
+
+    pub(crate) fn close(&self, code: ErrorCode, reason: &str) {
+        match self {
+            Self::Quic { conn, .. } => conn.close(code.0.into(), reason.as_bytes()),
+            #[cfg(feature = "gns")]
+            Self::Gns(l) => l.close(code, reason),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Shared {
+    pub(crate) link: Link,
+    pub(crate) outbox: Outbox<ClientMessage>,
+    pub(crate) session: Mutex<ClientSession>,
+    pub(crate) pending: Mutex<Pending>,
+    pub(crate) max_payload_len: usize,
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Critical sections never leave the data half-updated.
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -118,6 +146,15 @@ impl Client {
     /// TLS or socket setup failures, connection failures, or [`Error::Rejected`] if the broker
     /// refuses the handshake (bad token, version mismatch).
     pub async fn connect(config: ClientConfig) -> Result<Self, Error> {
+        match config.transport {
+            crate::Transport::Quic => {}
+            #[cfg(feature = "gns")]
+            crate::Transport::Gns => return crate::gns::connect(config).await,
+            #[cfg(not(feature = "gns"))]
+            crate::Transport::Gns => {
+                return Err(Error::Config("built without the gns feature".into()));
+            }
+        }
         let bind: SocketAddr = if config.server.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, 0).into()
         } else {
@@ -136,6 +173,9 @@ impl Client {
         endpoint: &quinn::Endpoint,
         config: ClientConfig,
     ) -> Result<Self, Error> {
+        if config.transport != crate::Transport::Quic {
+            return Err(Error::Config("connect_on is QUIC only; use connect".into()));
+        }
         let endpoint = endpoint.clone();
         let conn = endpoint
             .connect_with(quic_config(&config)?, config.server, &config.server_name)?
@@ -149,14 +189,14 @@ impl Client {
 
         let mut frames = FrameReader::new(4096);
         let id = loop {
-            if let Some(body) = frames.next_frame().map_err(|_| protocol(&conn))? {
-                let msg = ServerMessage::decode(body).map_err(|_| protocol(&conn))?;
+            if let Some(body) = frames.next_frame().map_err(|_| protocol_error(&conn))? {
+                let msg = ServerMessage::decode(body).map_err(|_| protocol_error(&conn))?;
                 match session.handle(msg)? {
                     Event::Connected { client } => break client,
                     Event::Error { code, reason, .. } => {
                         return Err(Error::Rejected { code, reason });
                     }
-                    _ => return Err(protocol(&conn)),
+                    _ => return Err(protocol_error(&conn)),
                 }
             }
             frames.buffer_mut().reserve(READ_CHUNK);
@@ -166,26 +206,51 @@ impl Client {
             }
         };
 
-        let shared = Arc::new(Shared {
+        let link = Link::Quic {
             conn: conn.clone(),
+            _endpoint: endpoint,
+        };
+        let (shared, tx, client) = Self::new(link, session, &config, id);
+        let s = shared.clone();
+        let linger = config.send_linger;
+        let c = conn.clone();
+        tokio::spawn(async move {
+            pubsub_net::send_loop(c, &s.outbox, send, linger).await;
+        });
+        tokio::spawn(control_reader(
+            shared.clone(),
+            conn.clone(),
+            recv,
+            frames,
+            tx.clone(),
+        ));
+        tokio::spawn(datagram_reader(shared.clone(), conn.clone(), tx.clone()));
+        tokio::spawn(stream_acceptor(shared.clone(), conn.clone(), tx.clone()));
+        tokio::spawn(watch_close(shared, conn, tx));
+        Ok(client)
+    }
+
+    /// The client state once the handshake is done, and the sender for its events.
+    pub(crate) fn new(
+        link: Link,
+        session: ClientSession,
+        config: &ClientConfig,
+        id: ClientId,
+    ) -> (Arc<Shared>, mpsc::Sender<ClientEvent>, Self) {
+        let shared = Arc::new(Shared {
+            link,
             outbox: Outbox::new(config.max_outbox_bytes),
             session: Mutex::new(session),
             pending: Mutex::new(HashMap::new()),
             max_payload_len: config.max_payload_len,
-            _endpoint: endpoint,
         });
         let (tx, events) = mpsc::channel(config.event_capacity.max(1));
-
-        let s = shared.clone();
-        let linger = config.send_linger;
-        tokio::spawn(async move {
-            pubsub_net::send_loop(s.conn.clone(), &s.outbox, send, linger).await;
-        });
-        tokio::spawn(control_reader(shared.clone(), recv, frames, tx.clone()));
-        tokio::spawn(datagram_reader(shared.clone(), tx.clone()));
-        tokio::spawn(stream_acceptor(shared.clone(), tx.clone()));
-        tokio::spawn(watch_close(shared.clone(), tx));
-        Ok(Self { shared, events, id })
+        let client = Self {
+            shared: shared.clone(),
+            events,
+            id,
+        };
+        (shared, tx, client)
     }
 
     /// Our broker-assigned id.
@@ -219,7 +284,7 @@ impl Client {
             Reliability::Unreliable => {
                 let max = self
                     .shared
-                    .conn
+                    .link
                     .max_datagram_size()
                     .ok_or(PublishError::DatagramsUnsupported)?;
                 let overhead = varint::len(topic.0.into()) + varint::len(len as u64);
@@ -345,15 +410,19 @@ impl Client {
         self.events.try_recv().ok()
     }
 
-    /// Transport statistics (RTT, congestion window, losses), for diagnostics.
+    /// QUIC statistics (RTT, congestion window, losses), for diagnostics. `None` over GNS.
     #[must_use]
-    pub fn stats(&self) -> quinn::ConnectionStats {
-        self.shared.conn.stats()
+    pub fn stats(&self) -> Option<quinn::ConnectionStats> {
+        match &self.shared.link {
+            Link::Quic { conn, .. } => Some(conn.stats()),
+            #[cfg(feature = "gns")]
+            Link::Gns(_) => None,
+        }
     }
 
     /// Closes the connection.
     pub fn close(&self) {
-        self.shared.conn.close(0u8.into(), b"bye");
+        self.shared.link.close(ErrorCode(0), "bye");
     }
 }
 
@@ -413,76 +482,98 @@ fn closed(conn: &quinn::Connection) -> Error {
     }
 }
 
-fn protocol(conn: &quinn::Connection) -> Error {
+fn protocol_error(conn: &quinn::Connection) -> Error {
     conn.close(ErrorCode::PROTOCOL_VIOLATION.0.into(), b"malformed message");
     Error::Closed
 }
 
+fn protocol(shared: &Shared) -> Stop {
+    shared
+        .link
+        .close(ErrorCode::PROTOCOL_VIOLATION, "malformed message");
+    Stop
+}
+
 async fn control_reader(
     shared: Arc<Shared>,
+    conn: quinn::Connection,
     mut recv: quinn::RecvStream,
     mut frames: FrameReader,
     tx: mpsc::Sender<ClientEvent>,
 ) {
     loop {
-        loop {
-            let body = match frames.next_frame() {
-                Ok(Some(b)) => b,
-                Ok(None) => break,
-                Err(_) => return drop(protocol(&shared.conn)),
-            };
-            let Ok(msg) = ServerMessage::decode(body) else {
-                return drop(protocol(&shared.conn));
-            };
-            let event = {
-                let mut session = lock(&shared.session);
-                match session.handle(msg) {
-                    Ok(Event::TopicDiscovered { topic }) => {
-                        session
-                            .topic(topic)
-                            .map(|info| ClientEvent::TopicDiscovered {
-                                topic,
-                                name: info.name.clone(),
-                                reliability: info.reliability,
-                            })
-                    }
-                    Ok(Event::TopicLost { topic }) => Some(ClientEvent::TopicLost { topic }),
-                    Ok(Event::ClientConnected { client, role }) => {
-                        Some(ClientEvent::ClientConnected { client, role })
-                    }
-                    Ok(Event::ClientDisconnected { client }) => {
-                        Some(ClientEvent::ClientDisconnected { client })
-                    }
-                    Ok(Event::Ok { request }) => route(&shared, request, Ok(Reply::Ok)),
-                    Ok(Event::TopicCreated { request, topic }) => {
-                        route(&shared, request, Ok(Reply::TopicCreated(topic)))
-                    }
-                    Ok(Event::Error {
-                        request: Some(request),
-                        code,
-                        reason,
-                    }) => route(&shared, request, Err((code, reason))),
-                    Ok(Event::Error {
-                        request: None,
-                        code,
-                        reason,
-                    }) => Some(ClientEvent::Error { code, reason }),
-                    Ok(Event::Connected { .. }) | Err(_) => {
-                        drop(session);
-                        return drop(protocol(&shared.conn));
-                    }
-                }
-            };
-            if let Some(e) = event
-                && tx.send(e).await.is_err()
-            {
-                return;
-            }
+        if handle_control(&shared, &mut frames, &tx).await.is_err() {
+            return;
         }
         frames.buffer_mut().reserve(READ_CHUNK);
         match recv.read_buf(frames.buffer_mut()).await {
             Ok(n) if n > 0 => {}
-            _ => return,
+            _ => return drop(conn),
+        }
+    }
+}
+
+/// Stop reading: the application is gone, or the broker broke the protocol (closed here).
+pub(crate) struct Stop;
+
+/// Turns every complete control frame into events.
+pub(crate) async fn handle_control(
+    shared: &Shared,
+    frames: &mut FrameReader,
+    tx: &mpsc::Sender<ClientEvent>,
+) -> Result<(), Stop> {
+    loop {
+        let body = match frames.next_frame() {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(()),
+            Err(_) => return Err(protocol(shared)),
+        };
+        let Ok(msg) = ServerMessage::decode(body) else {
+            return Err(protocol(shared));
+        };
+        let event = {
+            let mut session = lock(&shared.session);
+            match session.handle(msg) {
+                Ok(Event::TopicDiscovered { topic }) => {
+                    session
+                        .topic(topic)
+                        .map(|info| ClientEvent::TopicDiscovered {
+                            topic,
+                            name: info.name.clone(),
+                            reliability: info.reliability,
+                        })
+                }
+                Ok(Event::TopicLost { topic }) => Some(ClientEvent::TopicLost { topic }),
+                Ok(Event::ClientConnected { client, role }) => {
+                    Some(ClientEvent::ClientConnected { client, role })
+                }
+                Ok(Event::ClientDisconnected { client }) => {
+                    Some(ClientEvent::ClientDisconnected { client })
+                }
+                Ok(Event::Ok { request }) => route(shared, request, Ok(Reply::Ok)),
+                Ok(Event::TopicCreated { request, topic }) => {
+                    route(shared, request, Ok(Reply::TopicCreated(topic)))
+                }
+                Ok(Event::Error {
+                    request: Some(request),
+                    code,
+                    reason,
+                }) => route(shared, request, Err((code, reason))),
+                Ok(Event::Error {
+                    request: None,
+                    code,
+                    reason,
+                }) => Some(ClientEvent::Error { code, reason }),
+                Ok(Event::Connected { .. }) | Err(_) => {
+                    drop(session);
+                    return Err(protocol(shared));
+                }
+            }
+        };
+        if let Some(e) = event
+            && tx.send(e).await.is_err()
+        {
+            return Err(Stop);
         }
     }
 }
@@ -502,23 +593,35 @@ fn route(
     }
 }
 
-async fn datagram_reader(shared: Arc<Shared>, tx: mpsc::Sender<ClientEvent>) {
+async fn datagram_reader(
+    shared: Arc<Shared>,
+    conn: quinn::Connection,
+    tx: mpsc::Sender<ClientEvent>,
+) {
     let with_publisher = lock(&shared.session).receives_publisher();
-    while let Ok(d) = shared.conn.read_datagram().await {
-        for msg in read_datagram(d, with_publisher) {
-            let Ok(msg) = msg else {
-                debug!("malformed datagram dropped");
-                break;
-            };
-            // Unreliable by nature: if the application is behind, drop rather than wait.
-            let _ = tx.try_send(ClientEvent::Message(msg));
-        }
+    while let Ok(d) = conn.read_datagram().await {
+        deliver_datagram(d, with_publisher, &tx);
     }
 }
 
-async fn stream_acceptor(shared: Arc<Shared>, tx: mpsc::Sender<ClientEvent>) {
+/// Unreliable by nature: if the application is behind, drop rather than wait.
+pub(crate) fn deliver_datagram(d: Bytes, with_publisher: bool, tx: &mpsc::Sender<ClientEvent>) {
+    for msg in read_datagram(d, with_publisher) {
+        let Ok(msg) = msg else {
+            debug!("malformed datagram dropped");
+            break;
+        };
+        let _ = tx.try_send(ClientEvent::Message(msg));
+    }
+}
+
+async fn stream_acceptor(
+    shared: Arc<Shared>,
+    conn: quinn::Connection,
+    tx: mpsc::Sender<ClientEvent>,
+) {
     let with_publisher = lock(&shared.session).receives_publisher();
-    while let Ok(recv) = shared.conn.accept_uni().await {
+    while let Ok(recv) = conn.accept_uni().await {
         tokio::spawn(topic_stream(
             shared.clone(),
             recv,
@@ -545,7 +648,10 @@ async fn topic_stream(
                     }
                 }
                 Ok(None) => break,
-                Err(_) => return drop(protocol(&shared.conn)),
+                Err(_) => {
+                    protocol(&shared);
+                    return;
+                }
             }
         }
         reader.buffer_mut().reserve(READ_CHUNK);
@@ -556,20 +662,24 @@ async fn topic_stream(
     }
 }
 
-async fn watch_close(shared: Arc<Shared>, tx: mpsc::Sender<ClientEvent>) {
-    let err = shared.conn.closed().await;
-    // Fail every waiting call.
-    lock(&shared.pending).clear();
+async fn watch_close(shared: Arc<Shared>, conn: quinn::Connection, tx: mpsc::Sender<ClientEvent>) {
+    let err = conn.closed().await;
     let code = match &err {
         quinn::ConnectionError::ApplicationClosed(c) => {
             u32::try_from(c.error_code.into_inner()).ok().map(ErrorCode)
         }
         _ => None,
     };
-    let _ = tx
-        .send(ClientEvent::Disconnected {
-            code,
-            reason: err.to_string(),
-        })
-        .await;
+    disconnected(&shared, &tx, code, err.to_string()).await;
+}
+
+/// Fails every waiting call and delivers the final event.
+pub(crate) async fn disconnected(
+    shared: &Shared,
+    tx: &mpsc::Sender<ClientEvent>,
+    code: Option<ErrorCode>,
+    reason: String,
+) {
+    lock(&shared.pending).clear();
+    let _ = tx.send(ClientEvent::Disconnected { code, reason }).await;
 }
