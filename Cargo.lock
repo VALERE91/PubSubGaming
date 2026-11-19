@@ -825,6 +825,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "criterion",
+ "libc",
  "pubsub-proto",
  "quinn",
  "quinn-udp",

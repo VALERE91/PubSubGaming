@@ -30,6 +30,8 @@ latency percentiles. Run it on the broker host: latency uses one clock.
 cargo run --release -p pubsub-loadgen -- --cert cert.der --players 1000 --broker-pid <pid>
 ```
 
+Linux hosts shard the broker over several UDP sockets: see [docs/bench-linux.md](docs/bench-linux.md).
+
 Micro-benchmarks: `cargo bench -p pubsub-proto --bench codec`, `-p pubsub-net --bench outbox`,
 `-p pubsub-relevancy --bench grid`.
 

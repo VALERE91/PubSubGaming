@@ -97,9 +97,9 @@ async fn serve(config: Config) -> ExitCode {
         () = server.run() => {}
         _ = tokio::signal::ctrl_c() => info!("shutting down"),
     }
-    server.endpoint().close(0u8.into(), b"shutdown");
+    server.close(0u8.into(), b"shutdown");
     // Give clients a moment to receive the close; do not wait on unresponsive peers.
-    let _ = tokio::time::timeout(Duration::from_secs(3), server.endpoint().wait_idle()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), server.wait_idle()).await;
     ExitCode::SUCCESS
 }
 
