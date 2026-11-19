@@ -11,6 +11,7 @@ use rustls::pki_types::CertificateDer;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{Instrument, info, info_span};
 
+use crate::metrics::Metrics;
 use crate::peer::Peer;
 use crate::registry::Registry;
 use crate::relevancy::{PosCmd, RelCmd};
@@ -32,6 +33,7 @@ pub(crate) struct State {
     pub(crate) shards: Shards,
     pub(crate) relevancy: mpsc::UnboundedSender<RelCmd>,
     pub(crate) positions: mpsc::Sender<PosCmd>,
+    pub(crate) metrics: Arc<Metrics>,
     last_client: AtomicU32,
 }
 
@@ -97,6 +99,20 @@ pub struct Server {
     endpoint: quinn::Endpoint,
     state: Arc<State>,
     certificate: CertificateDer<'static>,
+    /// Runs quinn's socket I/O (endpoint and connection drivers) on a few threads, apart from
+    /// the shards and connection tasks. Many threads sending on one UDP socket contend in the
+    /// kernel: on macOS, 16 threads cost 10x the CPU of 2 for the same traffic, and latency
+    /// rose from ~7 ms to ~70 ms.
+    io: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Dropping a runtime blocks, which panics inside async code; let it wind down instead.
+        if let Some(io) = self.io.take() {
+            io.shutdown_background();
+        }
+    }
 }
 
 impl Server {
@@ -112,13 +128,32 @@ impl Server {
             cell_size: config.relevancy.cell_size,
             hysteresis: config.relevancy.hysteresis,
         })?;
-        let endpoint = quinn::Endpoint::server(server_config, config.listen)?;
+        let io = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(config.io_threads.max(1))
+            .thread_name("pubsub-io")
+            .enable_all()
+            .build()?;
+        let endpoint = {
+            // quinn spawns its drivers on the runtime current at creation.
+            let _io = io.enter();
+            pubsub_net::endpoint(
+                config.listen,
+                config.socket_buffer_bytes,
+                Some(server_config),
+            )?
+        };
         let (rel_tx, rel_rx) = mpsc::unbounded_channel();
         let (pos_tx, pos_rx) = mpsc::channel(POSITION_INBOX);
         let tick = config.tick();
+        let metrics = Arc::new(Metrics::default());
+        if config.metrics_interval_secs > 0 {
+            let every = std::time::Duration::from_secs(config.metrics_interval_secs);
+            tokio::spawn(crate::metrics::log(metrics.clone(), every));
+        }
         let state = Arc::new(State {
             limits: config.limits(),
-            shards: Shards::spawn(config.shard_count(), SHARD_INBOX),
+            shards: Shards::spawn(config.shard_count(), SHARD_INBOX, &metrics),
+            metrics,
             config,
             registry: Mutex::new(Registry::new()),
             peers: RwLock::default(),
@@ -137,6 +172,7 @@ impl Server {
             endpoint,
             state,
             certificate,
+            io: Some(io),
         })
     }
 
@@ -160,8 +196,9 @@ impl Server {
         &self.endpoint
     }
 
-    /// Accepts connections until the endpoint is closed.
-    pub async fn run(self) {
+    /// Accepts connections until the endpoint is closed. Keep the `Server` alive until the
+    /// endpoint is idle: dropping it stops the I/O runtime.
+    pub async fn run(&self) {
         info!(addr = ?self.endpoint.local_addr().ok(), "listening");
         while let Some(incoming) = self.endpoint.accept().await {
             if self.endpoint.open_connections() >= self.state.config.max_connections {

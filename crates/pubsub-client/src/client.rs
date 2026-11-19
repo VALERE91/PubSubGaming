@@ -110,10 +110,22 @@ impl Client {
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let mut endpoint = quinn::Endpoint::client(bind)?;
-        endpoint.set_default_client_config(quic_config(&config)?);
+        let endpoint = crate::endpoint(bind, config.socket_buffer_bytes)?;
+        Self::connect_on(&endpoint, config).await
+    }
+
+    /// Like [`connect`](Self::connect), on an existing endpoint: many clients can share one
+    /// UDP socket (load generators, bots, servers holding several connections).
+    ///
+    /// # Errors
+    /// See [`connect`](Self::connect).
+    pub async fn connect_on(
+        endpoint: &quinn::Endpoint,
+        config: ClientConfig,
+    ) -> Result<Self, Error> {
+        let endpoint = endpoint.clone();
         let conn = endpoint
-            .connect(config.server, &config.server_name)?
+            .connect_with(quic_config(&config)?, config.server, &config.server_name)?
             .await?;
         let (mut send, mut recv) = conn.open_bi().await?;
 
@@ -152,7 +164,10 @@ impl Client {
         let (tx, events) = mpsc::channel(config.event_capacity.max(1));
 
         let s = shared.clone();
-        tokio::spawn(async move { pubsub_net::send_loop(s.conn.clone(), &s.outbox, send).await });
+        let linger = config.send_linger;
+        tokio::spawn(async move {
+            pubsub_net::send_loop(s.conn.clone(), &s.outbox, send, linger).await;
+        });
         tokio::spawn(control_reader(shared.clone(), recv, frames, tx.clone()));
         tokio::spawn(datagram_reader(shared.clone(), tx.clone()));
         tokio::spawn(stream_acceptor(shared.clone(), tx.clone()));
@@ -315,6 +330,12 @@ impl Client {
     /// The next event if one is ready.
     pub fn try_next_event(&mut self) -> Option<ClientEvent> {
         self.events.try_recv().ok()
+    }
+
+    /// Transport statistics (RTT, congestion window, losses), for diagnostics.
+    #[must_use]
+    pub fn stats(&self) -> quinn::ConnectionStats {
+        self.shared.conn.stats()
     }
 
     /// Closes the connection.

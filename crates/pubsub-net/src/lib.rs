@@ -6,7 +6,8 @@
 //! reliable topic stream (payloads are never copied).
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::{Bytes, BytesMut};
 use pubsub_proto::{
@@ -15,6 +16,43 @@ use pubsub_proto::{
 };
 use tokio::sync::Notify;
 use tracing::debug;
+
+/// Binds a UDP socket with kernel buffers as close to `buffer_bytes` as the OS allows.
+/// Default buffers (under 1 MiB) overflow under load and the losses throttle QUIC congestion
+/// control. Some systems refuse sizes above their cap instead of clamping, so the size is
+/// halved until accepted.
+///
+/// # Errors
+/// If the socket cannot be created or bound.
+pub fn udp_socket(addr: SocketAddr, buffer_bytes: usize) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    for set in [Socket::set_recv_buffer_size, Socket::set_send_buffer_size] {
+        let mut size = buffer_bytes;
+        while size >= 64 * 1024 && set(&socket, size).is_err() {
+            size /= 2;
+        }
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// A quinn endpoint on a [`udp_socket`], as a server (`Some` config) or client-only (`None`).
+///
+/// # Errors
+/// If the socket cannot be bound. Must be called inside a tokio runtime.
+pub fn endpoint(
+    addr: SocketAddr,
+    buffer_bytes: usize,
+    server: Option<quinn::ServerConfig>,
+) -> std::io::Result<quinn::Endpoint> {
+    quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        server,
+        udp_socket(addr, buffer_bytes)?,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
 
 /// A control message that can be written as a frame on the control stream.
 pub trait ControlFrame {
@@ -170,10 +208,16 @@ impl<C> Outbox<C> {
 }
 
 /// Drains `outbox` onto `conn` until the connection ends or a write fails.
+///
+/// After a wakeup the task waits `linger` (or yields once if zero) before draining, so
+/// messages produced in the same instant by different tasks (e.g. one tick fanned out by
+/// several shards) leave in the same packets. Fewer, fuller packets is what makes the send
+/// path cheap: each packet costs a system call.
 pub async fn send_loop<C: ControlFrame>(
     conn: quinn::Connection,
     outbox: &Outbox<C>,
     mut control: quinn::SendStream,
+    linger: std::time::Duration,
 ) {
     let mut streams: HashMap<TopicAlias, quinn::SendStream> = HashMap::new();
     let mut buf = BytesMut::new();
@@ -181,6 +225,11 @@ pub async fn send_loop<C: ControlFrame>(
         tokio::select! {
             () = outbox.ready() => {}
             _ = conn.closed() => return,
+        }
+        if linger.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(linger).await;
         }
         let batch = outbox.take();
         if let Err(e) = flush(&conn, batch, &mut control, &mut streams, &mut buf).await {
@@ -295,6 +344,14 @@ mod tests {
             key,
             payload: Bytes::from_static(payload),
         }
+    }
+
+    #[test]
+    fn udp_socket_gets_bigger_buffers() {
+        let s = udp_socket("127.0.0.1:0".parse().unwrap(), 4 << 20).unwrap();
+        let s = socket2::Socket::from(s);
+        // Whatever the OS cap, we end up well above the usual sub-megabyte default.
+        assert!(s.recv_buffer_size().unwrap() >= 1 << 20);
     }
 
     #[test]

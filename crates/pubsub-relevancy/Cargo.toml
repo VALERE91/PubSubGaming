@@ -13,4 +13,9 @@ workspace = true
 pubsub-proto.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "grid"
+harness = false

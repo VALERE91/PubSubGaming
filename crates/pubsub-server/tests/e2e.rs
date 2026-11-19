@@ -56,7 +56,7 @@ fn broker(tweak: impl FnOnce(&mut Config)) -> Broker {
     let client_config =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
 
-    tokio::spawn(server.run());
+    tokio::spawn(async move { server.run().await });
     Broker {
         addr,
         client_config,

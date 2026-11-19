@@ -14,6 +14,7 @@ use pubsub_proto::{
 use tokio::io::AsyncReadExt;
 use tracing::{Instrument, debug, info};
 
+use crate::metrics::Metrics;
 use crate::peer::Peer;
 use crate::registry::Created;
 use crate::relevancy::{PosCmd, RelCmd};
@@ -55,6 +56,7 @@ pub(crate) async fn handle(state: Arc<State>, incoming: quinn::Incoming) {
     let (peer, recv, frames, session) = peer;
     let id = peer.id;
     info!(client = id.0, role = ?peer.role, "connected");
+    Metrics::add(&state.metrics.connected, 1);
     match serve(&state, &peer, recv, frames, session).await {
         End::Close(code, reason) => peer.close(code, reason),
         End::Gone => {}
@@ -64,6 +66,10 @@ pub(crate) async fn handle(state: Arc<State>, incoming: quinn::Incoming) {
     state.registry.lock().await.remove_client(id);
     let _ = state.relevancy.send(RelCmd::RemoveClient(id));
     state.shards.remove_client(id).await;
+    state
+        .metrics
+        .connected
+        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     info!(client = id.0, "disconnected");
 }
 
@@ -105,8 +111,9 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
         let _ = state.relevancy.send(RelCmd::AddPlayer(id));
     }
     let p = peer.clone();
+    let linger = std::time::Duration::from_micros(state.config.send_linger_us);
     tokio::spawn(
-        async move { pubsub_net::send_loop(p.conn.clone(), &p.outbox, send).await }
+        async move { pubsub_net::send_loop(p.conn.clone(), &p.outbox, send, linger).await }
             .in_current_span(),
     );
     Ok((peer, recv, frames, session))
@@ -175,29 +182,39 @@ async fn control(
 }
 
 fn datagram(state: &State, peer: &Peer, d: Bytes) -> Result<(), End> {
+    let m = &state.metrics;
     for msg in read_datagram(d, false) {
         let msg = msg?;
+        Metrics::add(&m.bytes_in, msg.payload.len() as u64);
         if msg.topic == TopicAlias::POSITIONS {
             if peer.role != Role::DedicatedServer {
                 debug!(client = peer.id.0, "position update from a player dropped");
                 continue;
             }
             let update = PositionUpdate::decode(msg.payload)?;
+            Metrics::add(&m.positions, 1);
             // Positions are state: if the relevancy task is behind, dropping is fine.
-            let _ = state.positions.try_send(PosCmd {
+            let cmd = PosCmd {
                 sender: peer.id,
                 update,
-            });
+            };
+            if state.positions.try_send(cmd).is_err() {
+                Metrics::add(&m.dropped, 1);
+            }
             continue;
         }
+        Metrics::add(&m.msgs_in, 1);
         // Unreliable: never wait for a busy shard, drop instead.
-        let _ = state.shards.of(msg.topic).try_send(ShardCmd::Publish {
+        let cmd = ShardCmd::Publish {
             topic: msg.topic,
             channel: Reliability::Unreliable,
             from: peer.id,
             role: peer.role,
             payload: msg.payload,
-        });
+        };
+        if state.shards.of(msg.topic).try_send(cmd).is_err() {
+            Metrics::add(&m.dropped, 1);
+        }
     }
     Ok(())
 }
@@ -211,6 +228,8 @@ async fn topic_stream(state: Arc<State>, peer: Arc<Peer>, mut recv: quinn::RecvS
         loop {
             match reader.next_message() {
                 Ok(Some(msg)) => {
+                    Metrics::add(&state.metrics.msgs_in, 1);
+                    Metrics::add(&state.metrics.bytes_in, msg.payload.len() as u64);
                     // Reliable: wait for the shard. This backpressures only this stream, and
                     // QUIC flow control pushes back on the publisher.
                     state
