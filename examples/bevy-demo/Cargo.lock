@@ -4488,8 +4488,10 @@ name = "pubsub-net"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "libc",
  "pubsub-proto",
  "quinn",
+ "quinn-udp",
  "socket2",
  "tokio",
  "tracing",
