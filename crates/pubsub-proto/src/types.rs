@@ -140,7 +140,47 @@ impl fmt::Display for TopicFilter {
     }
 }
 
+/// A topic message received on a datagram or a reliable stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// Topic alias.
+    pub topic: TopicAlias,
+    /// Who published it. Only present on data the broker delivers to dedicated servers.
+    pub publisher: Option<ClientId>,
+    /// Application payload, a zero-copy slice of the received buffer.
+    pub payload: bytes::Bytes,
+}
+
 // ---- wire helpers (crate-internal) ----
+
+/// Length of a message body: optional publisher varint, then the payload.
+pub(crate) fn body_len(publisher: Option<ClientId>, payload_len: usize) -> usize {
+    publisher.map_or(0, |p| varint::len(p.0.into())) + payload_len
+}
+
+pub(crate) fn put_publisher(buf: &mut impl BufMut, publisher: Option<ClientId>) {
+    if let Some(p) = publisher {
+        varint::put(buf, p.0.into());
+    }
+}
+
+/// Splits a message body into its optional publisher and its payload.
+pub(crate) fn split_body(
+    topic: TopicAlias,
+    mut body: bytes::Bytes,
+    with_publisher: bool,
+) -> Result<Message, DecodeError> {
+    let publisher = if with_publisher {
+        Some(ClientId::decode(&mut body)?)
+    } else {
+        None
+    };
+    Ok(Message {
+        topic,
+        publisher,
+        payload: body,
+    })
+}
 
 pub(crate) fn put_str(buf: &mut impl BufMut, s: &str) {
     varint::put(buf, s.len() as u64);
