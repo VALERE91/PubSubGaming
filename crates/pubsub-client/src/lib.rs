@@ -1,8 +1,146 @@
-//! Client library for the gaming PubSub: connects to the broker over QUIC and exposes
-//! an async API plus a synchronous poll handle for game loops.
+//! Client library for the gaming PubSub broker.
+//!
+//! - [`Client`]: async (tokio) API.
+//! - [`SyncClient`]: owns a small runtime; for game loops that call [`SyncClient::poll_events`]
+//!   once per frame.
+//!
+//! `publish` never blocks: it queues, and one background task packs datagrams and batches
+//! stream writes. The channel (datagram or stream) comes from the topic's reliability, learned
+//! when the topic was created or discovered.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_builds() {}
+mod client;
+mod sync;
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use bytes::Bytes;
+pub use client::{Client, ClientEvent, Reply};
+pub use pubsub_proto::{
+    ClientId, ErrorCode, Message, Position, Reliability, Request, RequestId, Role, SessionError,
+    TopicAlias, TopicFilter, TopicInfo, TopicName, WorldPlacement,
+};
+use rustls::pki_types::CertificateDer;
+pub use sync::SyncClient;
+
+/// Connection settings.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// Broker address.
+    pub server: SocketAddr,
+    /// TLS server name (must match the certificate).
+    pub server_name: String,
+    /// Role to register as.
+    pub role: Role,
+    /// Credential sent in `Hello`.
+    pub token: Bytes,
+    /// Trust exactly this certificate instead of the system roots (dev and tests).
+    pub pinned_cert: Option<CertificateDer<'static>>,
+    /// Reliable bytes queued before `publish` returns [`PublishError::OutboxFull`].
+    pub max_outbox_bytes: usize,
+    /// Max reliable payload (must not exceed the broker's limit).
+    pub max_payload_len: usize,
+    /// Events buffered before the library stops reading (streams wait, datagrams drop).
+    pub event_capacity: usize,
+    /// Reliable topic streams the broker may open toward us at once.
+    pub max_uni_streams: u32,
+    /// Keepalive interval; must be well below the idle timeout.
+    pub keep_alive: Duration,
+    /// Idle timeout.
+    pub idle_timeout: Duration,
+}
+
+impl ClientConfig {
+    /// Defaults for connecting to `server` as `role`.
+    #[must_use]
+    pub fn new(server: SocketAddr, server_name: impl Into<String>, role: Role) -> Self {
+        Self {
+            server,
+            server_name: server_name.into(),
+            role,
+            token: Bytes::new(),
+            pinned_cert: None,
+            max_outbox_bytes: 4 << 20,
+            max_payload_len: 1 << 20,
+            event_capacity: 64 * 1024,
+            max_uni_streams: 1024,
+            keep_alive: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Sets the `Hello` token.
+    #[must_use]
+    pub fn with_token(mut self, token: impl Into<Bytes>) -> Self {
+        self.token = token.into();
+        self
+    }
+
+    /// Trusts exactly `cert` (e.g. the broker's `--dev` certificate).
+    #[must_use]
+    pub fn with_pinned_cert(mut self, cert: CertificateDer<'static>) -> Self {
+        self.pinned_cert = Some(cert);
+        self
+    }
+}
+
+/// Connection and request errors.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Invalid settings (TLS, timeouts).
+    #[error("invalid configuration: {0}")]
+    Config(String),
+    /// Local socket.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Could not start connecting.
+    #[error(transparent)]
+    Connect(#[from] quinn::ConnectError),
+    /// The connection failed or was closed.
+    #[error(transparent)]
+    Connection(#[from] quinn::ConnectionError),
+    /// The broker refused the handshake.
+    #[error("rejected by broker: {code}: {reason}")]
+    Rejected {
+        /// Error code.
+        code: ErrorCode,
+        /// Detail from the broker.
+        reason: String,
+    },
+    /// The broker refused a request.
+    #[error("request failed: {code}: {reason}")]
+    Request {
+        /// Error code.
+        code: ErrorCode,
+        /// Detail from the broker.
+        reason: String,
+    },
+    /// Refused locally (e.g. a player making a server-only request).
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    /// The connection is closed.
+    #[error("connection closed")]
+    Closed,
+}
+
+/// Why `publish` refused a message. Nothing was queued.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PublishError {
+    /// Not created by us and not discovered (or lost since).
+    #[error("unknown topic {0:?}")]
+    UnknownTopic(TopicAlias),
+    /// Too big for a datagram (unreliable) or for `max_payload_len` (reliable).
+    #[error("payload of {len} bytes exceeds {max}")]
+    PayloadTooLarge {
+        /// Payload length.
+        len: usize,
+        /// Current maximum.
+        max: usize,
+    },
+    /// The reliable backlog is full; retry later or slow down.
+    #[error("outbox full")]
+    OutboxFull,
+    /// The connection does not support datagrams.
+    #[error("datagrams unsupported")]
+    DatagramsUnsupported,
 }

@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 pubsub-proto.workspace = true
 pubsub-relevancy.workspace = true
+pubsub-net.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 quinn.workspace = true

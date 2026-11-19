@@ -23,6 +23,12 @@ allow = [
 [licenses.private]
 ignore = true
 
+# Mozilla's root CA bundle (data, not code), pulled in by rustls-platform-verifier for the
+# client's default certificate verification. Scoped to this crate only.
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

@@ -10,7 +10,7 @@ use pubsub_proto::{ClientId, Reliability, Role, ServerMessage, TopicAlias, Topic
 use tokio::sync::mpsc;
 use tracing::trace;
 
-use crate::peer::{Data, Peer};
+use crate::peer::Peer;
 
 /// Commands a shard executes, in order.
 #[derive(Debug)]
@@ -154,14 +154,7 @@ impl Shard {
                 if let Some((publisher, payload)) = &t.retained
                     && *publisher != peer.id
                 {
-                    peer.send_data(
-                        t.reliability,
-                        Data {
-                            topic,
-                            publisher: *publisher,
-                            payload: payload.clone(),
-                        },
-                    );
+                    peer.send_data(t.reliability, topic, *publisher, payload.clone());
                 }
                 self.by_client.entry(peer.id).or_default().insert(topic);
                 t.subscribers.insert(peer.id, peer);
@@ -213,14 +206,7 @@ impl Shard {
         }
         for (id, peer) in &t.subscribers {
             if *id != from {
-                peer.send_data(
-                    t.reliability,
-                    Data {
-                        topic,
-                        publisher: from,
-                        payload: payload.clone(),
-                    },
-                );
+                peer.send_data(t.reliability, topic, from, payload.clone());
             }
         }
         t.retained = Some((from, payload));
