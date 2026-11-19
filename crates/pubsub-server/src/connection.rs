@@ -1,13 +1,16 @@
 //! One task per connection: handshake on the control stream, then a read loop over control
 //! frames, datagrams and incoming topic streams. Parsing happens here, in parallel across
 //! connections (tokio work-stealing); decoded messages go straight to the owning shard.
+//!
+//! The QUIC read path lives here; the transport-neutral steps (`check_hello`, `register`,
+//! `control`, `datagram`, `publish_reliable`, `cleanup`) are shared with other transports.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use pubsub_proto::{
-    ClientId, ClientMessage, DecodeError, ErrorCode, FrameReader, Input, PositionUpdate,
+    ClientId, ClientMessage, DecodeError, ErrorCode, FrameReader, Input, Message, PositionUpdate,
     Reliability, Request, RequestId, Role, ServerMessage, ServerSession, TopicAlias,
     TopicStreamReader, read_datagram,
 };
@@ -15,7 +18,7 @@ use tokio::io::AsyncReadExt;
 use tracing::{Instrument, debug, info};
 
 use crate::metrics::Metrics;
-use crate::peer::Peer;
+use crate::peer::{Link, Peer};
 use crate::registry::Created;
 use crate::relevancy::{PosCmd, RelCmd};
 use crate::server::State;
@@ -26,11 +29,24 @@ const READ_CHUNK: usize = 16 * 1024;
 
 /// Why a connection ends early.
 #[derive(Debug)]
-enum End {
+pub(crate) enum End {
     /// Close with this code.
     Close(ErrorCode, &'static str),
+    /// Bad credentials: send the session's reject message, then close with `AUTH_FAILED`.
+    Rejected,
     /// The peer or the network closed it.
     Gone,
+}
+
+impl End {
+    /// The code and reason to close with, if any.
+    pub(crate) fn close(&self) -> Option<(ErrorCode, &'static str)> {
+        match self {
+            Self::Close(code, reason) => Some((*code, reason)),
+            Self::Rejected => Some((ErrorCode::AUTH_FAILED, "authentication failed")),
+            Self::Gone => None,
+        }
+    }
 }
 
 impl From<DecodeError> for End {
@@ -47,21 +63,26 @@ pub(crate) async fn handle(state: Arc<State>, incoming: quinn::Incoming) {
             return;
         }
     };
+    let link = Link::Quic(conn.clone());
     let peer = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&state, &conn)).await {
         Ok(Ok(p)) => p,
-        Ok(Err(End::Close(code, reason))) => return conn.close(code.0.into(), reason.as_bytes()),
-        Ok(Err(End::Gone)) => return,
-        Err(_) => return conn.close(ErrorCode::PROTOCOL_VIOLATION.0.into(), b"handshake timeout"),
+        Ok(Err(end)) => {
+            if let Some((code, reason)) = end.close() {
+                link.close(code, reason);
+            }
+            return;
+        }
+        Err(_) => return link.close(ErrorCode::PROTOCOL_VIOLATION, "handshake timeout"),
     };
     let (peer, recv, frames, session) = peer;
-    let id = peer.id;
-    info!(client = id.0, role = ?peer.role, "connected");
-    Metrics::add(&state.metrics.connected, 1);
-    match serve(&state, &peer, recv, frames, session).await {
-        End::Close(code, reason) => peer.close(code, reason),
-        End::Gone => {}
+    if let Some((code, reason)) = serve(&state, &peer, recv, frames, session).await.close() {
+        peer.close(code, reason);
     }
-    // Cleanup: every structure holding this client forgets it.
+    cleanup(&state, peer.id).await;
+}
+
+/// Every structure holding this client forgets it.
+pub(crate) async fn cleanup(state: &State, id: ClientId) {
     state.remove_peer(id);
     state.registry.lock().await.remove_client(id);
     let _ = state.relevancy.send(RelCmd::RemoveClient(id));
@@ -85,6 +106,34 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
         }
         read(&mut recv, frames.buffer_mut()).await?;
     };
+    let role = match check_hello(state, &mut session, body) {
+        Err(End::Rejected) => {
+            let mut buf = bytes::BytesMut::new();
+            session.reject().encode(&mut buf);
+            let _ = send.write_all(&buf).await;
+            return Err(End::Rejected);
+        }
+        r => r?,
+    };
+    if role == Role::DedicatedServer {
+        conn.set_max_concurrent_uni_streams(state.config.server_max_uni_streams.into());
+    }
+    let peer = register(state, &mut session, role, Link::Quic(conn.clone()));
+    let p = peer.clone();
+    let linger = Duration::from_micros(state.config.send_linger_us);
+    let conn = conn.clone();
+    tokio::spawn(
+        async move { pubsub_net::send_loop(conn, &p.outbox, send, linger).await }.in_current_span(),
+    );
+    Ok((peer, recv, frames, session))
+}
+
+/// Decodes the first control frame: a hello with credentials this broker accepts.
+pub(crate) fn check_hello(
+    state: &State,
+    session: &mut ServerSession,
+    body: Bytes,
+) -> Result<Role, End> {
     let msg = ClientMessage::decode(body, &state.limits)?;
     let input = session
         .handle(msg)
@@ -92,20 +141,26 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
     let Input::Hello { role, token } = input else {
         return Err(End::Close(ErrorCode::PROTOCOL_VIOLATION, "expected hello"));
     };
-    if !state.authorize(role, &token) {
-        let mut buf = bytes::BytesMut::new();
-        session.reject().encode(&mut buf);
-        let _ = send.write_all(&buf).await;
-        return Err(End::Close(ErrorCode::AUTH_FAILED, "authentication failed"));
+    if state.authorize(role, &token) {
+        Ok(role)
+    } else {
+        Err(End::Rejected)
     }
-    if role == Role::DedicatedServer {
-        conn.set_max_concurrent_uni_streams(state.config.server_max_uni_streams.into());
-    }
+}
+
+/// Admits an authenticated client: assigns its id, queues the accept, and makes it reachable
+/// by shards and relevancy. The caller starts the send task draining `peer.outbox`.
+pub(crate) fn register(
+    state: &State,
+    session: &mut ServerSession,
+    role: Role,
+    link: Link,
+) -> Arc<Peer> {
     let id = state.next_client();
     let peer = Arc::new(Peer::new(
         id,
         role,
-        conn.clone(),
+        link,
         if role == Role::DedicatedServer {
             state.config.server_max_outbox_bytes
         } else {
@@ -117,13 +172,9 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
     if role == Role::Player {
         let _ = state.relevancy.send(RelCmd::AddPlayer(id));
     }
-    let p = peer.clone();
-    let linger = std::time::Duration::from_micros(state.config.send_linger_us);
-    tokio::spawn(
-        async move { pubsub_net::send_loop(p.conn.clone(), &p.outbox, send, linger).await }
-            .in_current_span(),
-    );
-    Ok((peer, recv, frames, session))
+    info!(client = id.0, ?role, "connected");
+    Metrics::add(&state.metrics.connected, 1);
+    peer
 }
 
 /// Reads more bytes into `buf`. End of stream or a reset means the peer is gone.
@@ -142,6 +193,7 @@ async fn serve(
     mut frames: FrameReader,
     mut session: ServerSession,
 ) -> End {
+    let Link::Quic(conn) = &peer.link;
     loop {
         // Every branch is cancel-safe: losing the race never loses data.
         let step = tokio::select! {
@@ -149,11 +201,11 @@ async fn serve(
                 Ok(()) => control(state, peer, &mut frames, &mut session).await,
                 Err(e) => Err(e),
             },
-            d = peer.conn.read_datagram() => match d {
+            d = conn.read_datagram() => match d {
                 Ok(d) => datagram(state, peer, d),
                 Err(_) => Err(End::Gone),
             },
-            s = peer.conn.accept_uni() => match s {
+            s = conn.accept_uni() => match s {
                 Ok(s) => {
                     tokio::spawn(topic_stream(state.clone(), peer.clone(), s).in_current_span());
                     Ok(())
@@ -167,7 +219,7 @@ async fn serve(
     }
 }
 
-async fn control(
+pub(crate) async fn control(
     state: &State,
     peer: &Arc<Peer>,
     frames: &mut FrameReader,
@@ -188,7 +240,7 @@ async fn control(
     Ok(())
 }
 
-fn datagram(state: &State, peer: &Peer, d: Bytes) -> Result<(), End> {
+pub(crate) fn datagram(state: &State, peer: &Peer, d: Bytes) -> Result<(), End> {
     let m = &state.metrics;
     for msg in read_datagram(d, false) {
         let msg = msg?;
@@ -234,25 +286,9 @@ async fn topic_stream(state: Arc<State>, peer: Arc<Peer>, mut recv: quinn::RecvS
         }
         loop {
             match reader.next_message() {
-                Ok(Some(msg)) => {
-                    Metrics::add(&state.metrics.msgs_in, 1);
-                    Metrics::add(&state.metrics.bytes_in, msg.payload.len() as u64);
-                    // Reliable: wait for the shard. This backpressures only this stream, and
-                    // QUIC flow control pushes back on the publisher.
-                    state
-                        .shards
-                        .send(
-                            msg.topic,
-                            ShardCmd::Publish {
-                                topic: msg.topic,
-                                channel: Reliability::Reliable,
-                                from: peer.id,
-                                role: peer.role,
-                                payload: msg.payload,
-                            },
-                        )
-                        .await;
-                }
+                // Waiting for the shard backpressures only this stream, and QUIC flow control
+                // pushes back on the publisher.
+                Ok(Some(msg)) => publish_reliable(&state, &peer, msg).await,
                 Ok(None) => break,
                 Err(_) => {
                     return peer.close(ErrorCode::PROTOCOL_VIOLATION, "malformed topic stream");
@@ -260,6 +296,20 @@ async fn topic_stream(state: Arc<State>, peer: Arc<Peer>, mut recv: quinn::RecvS
             }
         }
     }
+}
+
+/// Hands a reliable message to its shard, waiting if the shard is busy.
+pub(crate) async fn publish_reliable(state: &State, peer: &Peer, msg: Message) {
+    Metrics::add(&state.metrics.msgs_in, 1);
+    Metrics::add(&state.metrics.bytes_in, msg.payload.len() as u64);
+    let cmd = ShardCmd::Publish {
+        topic: msg.topic,
+        channel: Reliability::Reliable,
+        from: peer.id,
+        role: peer.role,
+        payload: msg.payload,
+    };
+    state.shards.send(msg.topic, cmd).await;
 }
 
 fn error(id: RequestId, code: ErrorCode, reason: &str) -> ServerMessage {

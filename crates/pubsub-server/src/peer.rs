@@ -4,20 +4,40 @@ use bytes::Bytes;
 use pubsub_net::{Data, Outbox};
 use pubsub_proto::{ClientId, ErrorCode, Reliability, Role, ServerMessage, TopicAlias};
 
+/// The connection a peer arrived on.
+#[derive(Debug, Clone)]
+pub(crate) enum Link {
+    Quic(quinn::Connection),
+}
+
+impl Link {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Quic(c) => c.close_reason().is_some(),
+        }
+    }
+
+    pub(crate) fn close(&self, code: ErrorCode, reason: &str) {
+        match self {
+            Self::Quic(c) => c.close(code.0.into(), reason.as_bytes()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Peer {
     pub(crate) id: ClientId,
     pub(crate) role: Role,
-    pub(crate) conn: quinn::Connection,
+    pub(crate) link: Link,
     pub(crate) outbox: Outbox<ServerMessage>,
 }
 
 impl Peer {
-    pub(crate) fn new(id: ClientId, role: Role, conn: quinn::Connection, max_bytes: usize) -> Self {
+    pub(crate) fn new(id: ClientId, role: Role, link: Link, max_bytes: usize) -> Self {
         Self {
             id,
             role,
-            conn,
+            link,
             outbox: Outbox::new(max_bytes),
         }
     }
@@ -38,7 +58,7 @@ impl Peer {
             key: from.0.into(),
             payload,
         };
-        if self.outbox.push_data(reliability, data).is_ok() || self.conn.close_reason().is_some() {
+        if self.outbox.push_data(reliability, data).is_ok() || self.link.is_closed() {
             return false;
         }
         self.close(ErrorCode::SLOW_CONSUMER, "slow consumer");
@@ -46,6 +66,6 @@ impl Peer {
     }
 
     pub(crate) fn close(&self, code: ErrorCode, reason: &str) {
-        self.conn.close(code.0.into(), reason.as_bytes());
+        self.link.close(code, reason);
     }
 }
