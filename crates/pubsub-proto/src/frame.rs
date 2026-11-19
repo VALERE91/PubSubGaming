@@ -130,10 +130,15 @@ impl TopicStreamReader {
             let Some((v, n)) = peek_varint(&self.frames.buf) else {
                 return Ok(None);
             };
-            let t = TopicAlias(u32::try_from(v).map_err(|_| DecodeError::InvalidValue {
-                what: "topic alias",
-                value: v,
-            })?);
+            // Alias 0 is the datagram-only position channel, never a stream.
+            let t = u32::try_from(v)
+                .ok()
+                .filter(|&a| a != TopicAlias::POSITIONS.0)
+                .map(TopicAlias)
+                .ok_or(DecodeError::InvalidValue {
+                    what: "topic alias",
+                    value: v,
+                })?;
             self.frames.buf.advance(n);
             *self.topic.insert(t)
         };
@@ -218,6 +223,13 @@ mod tests {
         r.push(&stream_bytes(3, p, &[vec![7; 10]]));
         let m = r.next_message().unwrap().unwrap();
         assert_eq!((m.publisher, m.payload.len()), (p, 10));
+    }
+
+    #[test]
+    fn rejects_position_alias_as_stream_topic() {
+        let mut r = TopicStreamReader::new(10, false);
+        r.push(&[0]);
+        assert!(r.next_message().is_err());
     }
 
     proptest! {

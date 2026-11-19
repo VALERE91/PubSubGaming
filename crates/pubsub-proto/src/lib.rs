@@ -8,7 +8,8 @@
 //!   read with a [`FrameReader`] and interpreted by a [`ServerSession`] / [`ClientSession`].
 //! - **Reliable topics**: one uni stream per (peer, topic), read with a [`TopicStreamReader`].
 //! - **Unreliable topics**: datagrams packed with a [`DatagramWriter`], read with
-//!   [`read_datagram`].
+//!   [`read_datagram`]. Alias [`TopicAlias::POSITIONS`] (0) is reserved for
+//!   [`PositionUpdate`]s from dedicated servers (latest wins, see [`LatestWins`]).
 //!
 //! Data sent by the broker to dedicated servers carries the publisher's [`ClientId`]; data to
 //! players and from any client does not.
@@ -17,6 +18,7 @@ mod control;
 mod datagram;
 mod error;
 mod frame;
+mod positions;
 mod session;
 mod types;
 pub mod varint;
@@ -25,6 +27,9 @@ pub use control::{ClientMessage, ErrorCode, MAX_REASON_LEN, Request, RequestId, 
 pub use datagram::{DatagramReader, DatagramWriter, read_datagram};
 pub use error::{DecodeError, EncodeError, TopicError};
 pub use frame::{FrameReader, TopicStreamReader, put_frame_header, put_stream_header};
+pub use positions::{
+    Entity, LatestWins, MAX_POSITION_UPDATE_LEN, PositionSeq, PositionUpdate, seq_newer,
+};
 pub use session::{ClientSession, Event, Input, ServerSession, SessionError, TopicInfo};
 pub use types::{
     ClientId, MAX_TOPIC_LEN, Message, Position, Reliability, Role, TopicAlias, TopicFilter,

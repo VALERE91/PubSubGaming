@@ -5,7 +5,10 @@
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::types::{body_len, put_publisher, split_body};
-use crate::{ClientId, DecodeError, EncodeError, Message, TopicAlias, varint};
+use crate::{
+    ClientId, DecodeError, EncodeError, MAX_POSITION_UPDATE_LEN, Message, PositionUpdate,
+    TopicAlias, varint,
+};
 
 /// Packs as many messages as fit into one datagram.
 #[derive(Debug)]
@@ -56,6 +59,19 @@ impl DatagramWriter {
         put_publisher(&mut self.buf, publisher);
         self.buf.put_slice(payload);
         Ok(true)
+    }
+
+    /// Appends a position update on [`TopicAlias::POSITIONS`]. Same return value as
+    /// [`push`](Self::push).
+    ///
+    /// # Errors
+    /// [`EncodeError::PayloadTooLarge`] only if the datagram size is absurdly small.
+    pub fn push_position(&mut self, update: &PositionUpdate) -> Result<bool, EncodeError> {
+        let mut body = [0u8; MAX_POSITION_UPDATE_LEN];
+        let mut rest = &mut body[..];
+        update.encode(&mut rest);
+        let len = MAX_POSITION_UPDATE_LEN - rest.len();
+        self.push(TopicAlias::POSITIONS, None, &body[..len])
     }
 
     /// Takes the packed datagram, or `None` if nothing was pushed since the last take.
@@ -154,6 +170,31 @@ mod tests {
         let mut it = read_datagram(Bytes::from_static(&[1, 5, 0, 0]), false);
         assert_eq!(it.next(), Some(Err(DecodeError::UnexpectedEnd)));
         assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn position_updates_share_datagrams_with_messages() {
+        let update = PositionUpdate::Topic {
+            topic: TopicAlias(4),
+            seq: 9,
+            placement: crate::WorldPlacement {
+                position: crate::Position {
+                    world: 1,
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                },
+                radius: 5.0,
+            },
+        };
+        let mut w = DatagramWriter::new(1200);
+        assert_eq!(w.push(TopicAlias(4), None, b"hi"), Ok(true));
+        assert_eq!(w.push_position(&update), Ok(true));
+        let msgs: Vec<_> = read_datagram(w.take().unwrap(), false)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(msgs[1].topic, TopicAlias::POSITIONS);
+        assert_eq!(PositionUpdate::decode(msgs[1].payload.clone()), Ok(update));
     }
 
     proptest! {
