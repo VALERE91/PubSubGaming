@@ -53,8 +53,12 @@ fn broker(tweak: impl FnOnce(&mut Config)) -> Broker {
     .with_root_certificates(roots)
     .with_no_client_auth();
     tls.alpn_protocols = vec![pubsub_proto::ALPN.to_vec()];
-    let client_config =
+    let mut client_config =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    // Like pubsub-client: a lost CONNECTION_CLOSE is only re-sent in answer to a packet from us.
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    client_config.transport_config(Arc::new(transport));
 
     tokio::spawn(async move { server.run().await });
     Broker {
