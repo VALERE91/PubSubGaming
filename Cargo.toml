@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["fuzz"]
+exclude = ["fuzz", "examples/bevy-demo"]
 
 [workspace.package]
 version = "0.1.0"
