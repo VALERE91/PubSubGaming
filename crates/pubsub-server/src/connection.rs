@@ -14,7 +14,7 @@ use pubsub_proto::{
 use tokio::io::AsyncReadExt;
 use tracing::{Instrument, debug, info};
 
-use crate::peer::{Peer, send_loop};
+use crate::peer::Peer;
 use crate::registry::Created;
 use crate::relevancy::{PosCmd, RelCmd};
 use crate::server::State;
@@ -104,7 +104,11 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
     if role == Role::Player {
         let _ = state.relevancy.send(RelCmd::AddPlayer(id));
     }
-    tokio::spawn(send_loop(peer.clone(), send).in_current_span());
+    let p = peer.clone();
+    tokio::spawn(
+        async move { pubsub_net::send_loop(p.conn.clone(), &p.outbox, send).await }
+            .in_current_span(),
+    );
     Ok((peer, recv, frames, session))
 }
 

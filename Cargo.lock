@@ -564,6 +564,17 @@ name = "pubsub-client"
 version = "0.1.0"
 
 [[package]]
+name = "pubsub-net"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "pubsub-proto",
+ "quinn",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pubsub-proto"
 version = "0.1.0"
 dependencies = [
@@ -586,6 +597,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "pubsub-net",
  "pubsub-proto",
  "pubsub-relevancy",
  "quinn",

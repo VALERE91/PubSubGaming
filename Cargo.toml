@@ -14,6 +14,9 @@ publish = false
 [workspace.dependencies]
 pubsub-proto = { path = "crates/pubsub-proto" }
 pubsub-relevancy = { path = "crates/pubsub-relevancy" }
+pubsub-net = { path = "crates/pubsub-net" }
+pubsub-client = { path = "crates/pubsub-client" }
+pubsub-server = { path = "crates/pubsub-server" }
 bytes = "1.12"
 thiserror = "2.0"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
