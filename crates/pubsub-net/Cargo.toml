@@ -16,6 +16,14 @@ quinn.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# Linux GSO/GRO and Windows USO/URO are on by default in quinn-udp; used directly only to report
+# what the host granted.
+quinn-udp = { version = "0.5", default-features = false }
+
+# Batched sendmsg_x/recvmsg_x (software GSO) on Apple platforms: one syscall per datagram is
+# the broker's ceiling on macOS otherwise. Private Apple API: fine for servers and dev tools.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+quinn-udp = { version = "0.5", default-features = false, features = ["fast-apple-datapath"] }
 
 [dev-dependencies]
 criterion.workspace = true
