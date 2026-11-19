@@ -3,3 +3,4 @@
 /fuzz/corpus
 /fuzz/artifacts
 *.pem
+/examples/bevy-demo/target

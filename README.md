@@ -32,3 +32,19 @@ cargo run --release -p pubsub-loadgen -- --cert cert.der --players 1000 --broker
 
 Micro-benchmarks: `cargo bench -p pubsub-proto --bench codec`, `-p pubsub-net --bench outbox`,
 `-p pubsub-relevancy --bench grid`.
+
+## Bevy demo
+
+A top-down 2D game in `examples/bevy-demo` (its own workspace, so Bevy stays out of the core
+crates' build): an authoritative game server with 300 wandering AIs on a 2000×2000 map, and
+player windows that draw **only the topics relevancy subscribed them to**.
+
+```sh
+examples/bevy-demo/run.sh      # broker + game server (god view) + 1 WASD player + 3 bots
+examples/bevy-demo/run.sh 6    # ... + 6 bots
+```
+
+- Player windows: your radius (enter) and hysteresis ring (leave); green ring = topic
+  discovered, red ring = topic lost. Nothing outside the radius is ever received.
+- God view: every entity, each player's radius, and lines to the topics the broker actually
+  subscribed that player to (each client reports its set on `seen/<id>`).
