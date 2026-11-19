@@ -14,6 +14,7 @@ use pubsub_proto::{
     ClientId, ClientMessage, DatagramWriter, EncodeError, Reliability, ServerMessage, TopicAlias,
     put_frame_header, put_stream_header,
 };
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Notify;
 use tracing::{debug, info};
 
@@ -25,7 +26,10 @@ use tracing::{debug, info};
 /// # Errors
 /// If the socket cannot be created or bound.
 pub fn udp_socket(addr: SocketAddr, buffer_bytes: usize) -> std::io::Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
+    Ok(socket(addr, buffer_bytes, false)?.into())
+}
+
+fn socket(addr: SocketAddr, buffer_bytes: usize, reuse_port: bool) -> std::io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     for set in [Socket::set_recv_buffer_size, Socket::set_send_buffer_size] {
         let mut size = buffer_bytes;
@@ -33,8 +37,14 @@ pub fn udp_socket(addr: SocketAddr, buffer_bytes: usize) -> std::io::Result<std:
             size /= 2;
         }
     }
+    #[cfg(target_os = "linux")]
+    if reuse_port {
+        socket.set_reuse_port(true)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reuse_port;
     socket.bind(&addr.into())?;
-    Ok(socket.into())
+    Ok(socket)
 }
 
 /// A quinn endpoint on a [`udp_socket`], as a server (`Some` config) or client-only (`None`).
@@ -47,11 +57,81 @@ pub fn endpoint(
     server: Option<quinn::ServerConfig>,
 ) -> std::io::Result<quinn::Endpoint> {
     let socket = udp_socket(addr, buffer_bytes)?;
+    log_offload(&socket, server.is_some());
+    new_endpoint(quinn::EndpointConfig::default(), server, socket)
+}
+
+/// `count` server endpoints sharing one UDP port, so socket I/O runs on several threads (one
+/// endpoint's driver is the ceiling near 10k clients). Linux only: elsewhere `count` is 1.
+///
+/// `SO_REUSEPORT` alone hashes the 4-tuple, so a client whose NAT rebinds would land on an
+/// endpoint that does not know its connection. Instead each endpoint puts its index in the
+/// first byte of the connection IDs it issues, and a classic BPF program steers packets by
+/// that byte.
+///
+/// # Errors
+/// If a socket cannot be bound or the BPF program attached. Must be called inside a tokio
+/// runtime.
+pub fn server_endpoints(
+    addr: SocketAddr,
+    buffer_bytes: usize,
+    server: quinn::ServerConfig,
+    count: usize,
+) -> std::io::Result<Vec<quinn::Endpoint>> {
+    #[cfg(target_os = "linux")]
+    let count = count.clamp(1, usize::from(u8::MAX));
+    #[cfg(not(target_os = "linux"))]
+    let count = {
+        if count > 1 {
+            tracing::warn!(count, "socket sharding needs Linux; using one socket");
+        }
+        1
+    };
+    if count == 1 {
+        return Ok(vec![endpoint(addr, buffer_bytes, Some(server))?]);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let first = socket(addr, buffer_bytes, true)?;
+        let addr = first.local_addr()?.as_socket().unwrap_or(addr);
+        reuseport::attach_cid_steering(&first, count)?;
+        let mut sockets = vec![first];
+        // The kernel numbers sockets in bind order: socket i must be endpoint i.
+        for _ in 1..count {
+            sockets.push(socket(addr, buffer_bytes, true)?);
+        }
+        info!(count, %addr, "UDP sockets sharded by connection ID");
+        (0..=u8::MAX)
+            .zip(sockets)
+            .map(|(index, s)| {
+                let s: std::net::UdpSocket = s.into();
+                if index == 0 {
+                    log_offload(&s, true);
+                }
+                let mut config = quinn::EndpointConfig::default();
+                config.cid_generator(move || Box::new(reuseport::IndexedCid::new(index)));
+                new_endpoint(config, Some(server.clone()), s)
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    unreachable!("count is 1 off Linux")
+}
+
+fn new_endpoint(
+    config: quinn::EndpointConfig,
+    server: Option<quinn::ServerConfig>,
+    socket: std::net::UdpSocket,
+) -> std::io::Result<quinn::Endpoint> {
+    quinn::Endpoint::new(config, server, socket, Arc::new(quinn::TokioRuntime))
+}
+
+fn log_offload(socket: &std::net::UdpSocket, server: bool) {
     // quinn-udp silently falls back to one datagram per syscall where the OS or NIC refuses
     // segmentation offload (common in VMs and containers): say what this host granted.
-    if let Ok(s) = quinn_udp::UdpSocketState::new((&socket).into()) {
+    if let Ok(s) = quinn_udp::UdpSocketState::new(socket.into()) {
         let (gso, gro) = (s.max_gso_segments(), s.gro_segments());
-        if server.is_some() {
+        if server {
             info!(
                 gso,
                 gro,
@@ -65,12 +145,104 @@ pub fn endpoint(
             );
         }
     }
-    quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        server,
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )
+}
+
+#[cfg(target_os = "linux")]
+mod reuseport {
+    use std::hash::{BuildHasher, RandomState};
+    use std::os::fd::AsRawFd;
+
+    use quinn::{ConnectionId, ConnectionIdGenerator};
+    use socket2::Socket;
+
+    const CID_LEN: usize = 8;
+
+    /// Random connection IDs whose first byte is the endpoint index.
+    pub(crate) struct IndexedCid {
+        index: u8,
+        // SipHash of a counter under a secret per-endpoint key, like quinn's default generator.
+        key: RandomState,
+        counter: u64,
+    }
+
+    impl IndexedCid {
+        pub(crate) fn new(index: u8) -> Self {
+            Self {
+                index,
+                key: RandomState::new(),
+                counter: 0,
+            }
+        }
+    }
+
+    impl ConnectionIdGenerator for IndexedCid {
+        fn generate_cid(&mut self) -> ConnectionId {
+            self.counter += 1;
+            let mut bytes = self.key.hash_one(self.counter).to_le_bytes();
+            bytes[0] = self.index;
+            ConnectionId::new(&bytes)
+        }
+
+        fn cid_len(&self) -> usize {
+            CID_LEN
+        }
+
+        fn cid_lifetime(&self) -> Option<std::time::Duration> {
+            None
+        }
+    }
+
+    /// The reuseport group's program: returns `dcid[0] % count`, the socket index. Short
+    /// headers carry the destination CID at byte 1; long headers at byte 6 (after flags,
+    /// version, length). A client's first Initial carries its own random CID, which spreads
+    /// new connections; every later packet carries a CID this endpoint issued.
+    pub(crate) fn attach_cid_steering(socket: &Socket, count: usize) -> std::io::Result<()> {
+        use libc::{
+            BPF_A, BPF_ABS, BPF_ALU, BPF_B, BPF_JA, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_MOD,
+            BPF_RET, sock_filter, sock_fprog,
+        };
+        // Not in libc for linux-gnu; 51 on every arch but mips/sparc/parisc.
+        const SO_ATTACH_REUSEPORT_CBPF: libc::c_int = 51;
+        #[allow(clippy::cast_possible_truncation)] // BPF opcodes fit in u16
+        const fn op(code: u32, jt: u8, jf: u8, k: u32) -> sock_filter {
+            sock_filter {
+                code: code as u16,
+                jt,
+                jf,
+                k,
+            }
+        }
+        let count = u32::try_from(count).expect("count <= 255");
+        let program = [
+            op(BPF_LD | BPF_B | BPF_ABS, 0, 0, 0),      // A = header byte
+            op(BPF_JMP | BPF_JSET | BPF_K, 0, 2, 0x80), // long header?
+            op(BPF_LD | BPF_B | BPF_ABS, 0, 0, 6),      // yes: A = dcid[0]
+            op(BPF_JMP | BPF_JA, 0, 0, 1),
+            op(BPF_LD | BPF_B | BPF_ABS, 0, 0, 1), // no: A = dcid[0]
+            op(BPF_ALU | BPF_MOD | BPF_K, 0, 0, count),
+            op(BPF_RET | BPF_A, 0, 0, 0),
+        ];
+        let fprog = sock_fprog {
+            len: u16::try_from(program.len()).expect("short program"),
+            filter: program.as_ptr().cast_mut(),
+        };
+        // SAFETY: valid fd; the kernel copies the program before returning.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_ATTACH_REUSEPORT_CBPF,
+                std::ptr::from_ref(&fprog).cast(),
+                libc::socklen_t::try_from(std::mem::size_of::<sock_fprog>()).expect("small"),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }
 
 /// A control message that can be written as a frame on the control stream.

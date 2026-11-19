@@ -46,6 +46,9 @@ pub struct Config {
     /// Threads running QUIC socket I/O, separate from the worker threads (shards, parsing).
     /// Keep it small: threads sharing one UDP socket contend in the kernel.
     pub io_threads: usize,
+    /// UDP sockets sharing the listen port, each with its own QUIC endpoint, so socket I/O
+    /// spreads over the I/O threads. Defaults to `io_threads` on Linux; elsewhere always 1.
+    pub sockets: Option<usize>,
     /// UDP socket send/receive buffer size requested from the OS (it may cap it).
     pub socket_buffer_bytes: usize,
     /// Seconds between metrics log lines; 0 disables them.
@@ -98,6 +101,7 @@ impl Default for Config {
             socket_buffer_bytes: 8 << 20,
             send_linger_us: 1000,
             io_threads: 2,
+            sockets: None,
             worker_threads: None,
             metrics_interval_secs: 10,
             relevancy: RelevancyConfig::default(),
@@ -129,6 +133,16 @@ impl Config {
         self.shards
             .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
             .unwrap_or(1)
+            .max(1)
+    }
+
+    pub(crate) fn socket_count(&self) -> usize {
+        self.sockets
+            .unwrap_or(if cfg!(target_os = "linux") {
+                self.io_threads
+            } else {
+                1
+            })
             .max(1)
     }
 
