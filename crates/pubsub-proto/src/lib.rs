@@ -39,6 +39,9 @@ pub use types::{
 /// Protocol version carried in the handshake. Peers with a different version are rejected.
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// TLS ALPN identifier negotiated by QUIC connections.
+pub const ALPN: &[u8] = b"pubsub/1";
+
 /// Size caps enforced while decoding, so a peer cannot make us allocate arbitrary memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {

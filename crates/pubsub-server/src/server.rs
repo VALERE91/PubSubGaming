@@ -1,0 +1,189 @@
+//! Shared broker state and the accept loop.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use pubsub_proto::{ClientId, Limits, Role};
+use pubsub_relevancy::Relevancy;
+use rustls::pki_types::CertificateDer;
+use tokio::sync::{Mutex, mpsc};
+use tracing::{Instrument, info, info_span};
+
+use crate::peer::Peer;
+use crate::registry::Registry;
+use crate::relevancy::{PosCmd, RelCmd};
+use crate::shard::Shards;
+use crate::{Config, Error, connection};
+
+const SHARD_INBOX: usize = 64 * 1024;
+const POSITION_INBOX: usize = 64 * 1024;
+
+/// State shared by every connection task.
+#[derive(Debug)]
+pub(crate) struct State {
+    pub(crate) config: Config,
+    pub(crate) limits: Limits,
+    /// Async mutex: registry changes and the shard commands they cause are sent under it, so
+    /// shards see creates, deletes and subscriptions in a consistent order.
+    pub(crate) registry: Mutex<Registry>,
+    peers: RwLock<HashMap<ClientId, Arc<Peer>>>,
+    pub(crate) shards: Shards,
+    pub(crate) relevancy: mpsc::UnboundedSender<RelCmd>,
+    pub(crate) positions: mpsc::Sender<PosCmd>,
+    last_client: AtomicU32,
+}
+
+impl State {
+    pub(crate) fn peer(&self, id: ClientId) -> Option<Arc<Peer>> {
+        self.peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+    }
+
+    pub(crate) fn add_peer(&self, peer: Arc<Peer>) {
+        self.peers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer.id, peer);
+    }
+
+    pub(crate) fn remove_peer(&self, id: ClientId) {
+        self.peers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    /// Next client id, never 0.
+    // shortcut: ids wrap after 2^32 connections and could collide with a still-connected
+    // client after that; track live ids if a broker ever lives that long.
+    pub(crate) fn next_client(&self) -> ClientId {
+        loop {
+            let id = self
+                .last_client
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if id != 0 {
+                return ClientId(id);
+            }
+        }
+    }
+
+    /// Token check. Dedicated servers must present a configured token; players are open for now.
+    pub(crate) fn authorize(&self, role: Role, token: &[u8]) -> bool {
+        match role {
+            Role::Player => true,
+            Role::DedicatedServer => self
+                .config
+                .server_tokens
+                .iter()
+                .fold(false, |ok, t| ok | ct_eq(t.as_bytes(), token)),
+        }
+    }
+}
+
+/// Constant-time comparison (for equal lengths; the length itself is not secret).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A bound, running broker.
+#[derive(Debug)]
+pub struct Server {
+    endpoint: quinn::Endpoint,
+    state: Arc<State>,
+    certificate: CertificateDer<'static>,
+}
+
+impl Server {
+    /// Binds the UDP socket and starts the shard and relevancy tasks. Must be called inside a
+    /// tokio runtime.
+    ///
+    /// # Errors
+    /// If the certificate cannot be loaded, the relevancy config is invalid, or the socket
+    /// cannot be bound.
+    pub fn bind(config: Config) -> Result<Self, Error> {
+        let (server_config, certificate) = crate::tls::server_config(&config)?;
+        let engine = Relevancy::new(pubsub_relevancy::Config {
+            cell_size: config.relevancy.cell_size,
+            hysteresis: config.relevancy.hysteresis,
+        })?;
+        let endpoint = quinn::Endpoint::server(server_config, config.listen)?;
+        let (rel_tx, rel_rx) = mpsc::unbounded_channel();
+        let (pos_tx, pos_rx) = mpsc::channel(POSITION_INBOX);
+        let tick = config.tick();
+        let state = Arc::new(State {
+            limits: config.limits(),
+            shards: Shards::spawn(config.shard_count(), SHARD_INBOX),
+            config,
+            registry: Mutex::new(Registry::new()),
+            peers: RwLock::default(),
+            relevancy: rel_tx,
+            positions: pos_tx,
+            last_client: AtomicU32::new(0),
+        });
+        tokio::spawn(crate::relevancy::run(
+            state.clone(),
+            engine,
+            tick,
+            rel_rx,
+            pos_rx,
+        ));
+        Ok(Self {
+            endpoint,
+            state,
+            certificate,
+        })
+    }
+
+    /// The bound address (useful with port 0).
+    ///
+    /// # Errors
+    /// If the socket address cannot be read.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    /// The leaf certificate, for clients to pin (dev certificates).
+    #[must_use]
+    pub fn certificate(&self) -> &CertificateDer<'static> {
+        &self.certificate
+    }
+
+    /// The QUIC endpoint, e.g. to `close()` it for shutdown.
+    #[must_use]
+    pub fn endpoint(&self) -> &quinn::Endpoint {
+        &self.endpoint
+    }
+
+    /// Accepts connections until the endpoint is closed.
+    pub async fn run(self) {
+        info!(addr = ?self.endpoint.local_addr().ok(), "listening");
+        while let Some(incoming) = self.endpoint.accept().await {
+            if self.endpoint.open_connections() >= self.state.config.max_connections {
+                incoming.refuse();
+                continue;
+            }
+            let state = self.state.clone();
+            let span = info_span!("conn", remote = %incoming.remote_address());
+            tokio::spawn(connection::handle(state, incoming).instrument(span));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ct_eq;
+
+    #[test]
+    fn constant_time_eq() {
+        assert!(ct_eq(b"secret", b"secret"));
+        assert!(!ct_eq(b"secret", b"secreT"));
+        assert!(!ct_eq(b"secret", b"secret!"));
+        assert!(ct_eq(b"", b""));
+    }
+}
