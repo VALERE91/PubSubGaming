@@ -106,7 +106,11 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
         id,
         role,
         conn.clone(),
-        state.config.max_outbox_bytes,
+        if role == Role::DedicatedServer {
+            state.config.server_max_outbox_bytes
+        } else {
+            state.config.max_outbox_bytes
+        },
     ));
     peer.outbox.push_control(session.accept(id));
     state.add_peer(peer.clone());
