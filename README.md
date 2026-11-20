@@ -42,8 +42,8 @@ crates' build): an authoritative game server with 300 wandering AIs on a 2000×2
 player windows that draw **only the topics relevancy subscribed them to**.
 
 ```sh
-examples/bevy-demo/run.sh      # broker + game server (god view) + 1 WASD player + 3 bots
-examples/bevy-demo/run.sh 6    # ... + 6 bots
+./demo.sh                      # broker + game server (god view) + 1 WASD player + 3 bots
+./demo.sh 6                    # ... + 6 bots
 ```
 
 - Player windows: your radius (enter) and hysteresis ring (leave); green ring = topic
