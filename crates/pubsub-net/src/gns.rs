@@ -229,7 +229,13 @@ fn flush<C: ControlFrame, S: IsReady>(
         let mut b = BytesMut::new();
         b.put_u8(END_TOPIC);
         put_stream_header(&mut b, topic);
-        push(&mut out, conn, b, SendFlags::RELIABLE, lane(topic));
+        push(
+            &mut out,
+            conn,
+            Vec::from(b),
+            SendFlags::RELIABLE,
+            lane(topic),
+        );
     }
     send(socket, out)
 }
@@ -251,13 +257,13 @@ fn send<S: IsReady>(socket: &GnsSocket<S>, out: Out) -> Result<(), SendError> {
     result
 }
 
-fn push(out: &mut Out, conn: GnsConnection, bytes: BytesMut, flags: SendFlags, lane: u16) {
+fn push(out: &mut Out, conn: GnsConnection, bytes: Vec<u8>, flags: SendFlags, lane: u16) {
     // Only reached on a connection, so GNS is running.
     let Ok(global) = GnsGlobal::get() else { return };
-    let utils = global.utils();
-    // Vec::from(BytesMut) reuses the buffer: no copy.
-    let msg = utils
-        .allocate_message(conn, flags, Vec::from(bytes))
+    // GNS takes ownership of the buffer: no copy.
+    let msg = global
+        .utils()
+        .allocate_message(conn, flags, bytes)
         .set_lane(lane);
     out.push(msg);
 }
@@ -268,28 +274,20 @@ fn control_message<C: ControlFrame>(out: &mut Out, conn: GnsConnection, control:
     for m in control {
         m.encode_frame(&mut b);
     }
-    push(out, conn, b, SendFlags::RELIABLE, CONTROL_LANE);
+    push(out, conn, Vec::from(b), SendFlags::RELIABLE, CONTROL_LANE);
 }
 
 fn datagrams(out: &mut Out, conn: GnsConnection, data: &[Data]) {
-    let mut w = DatagramWriter::new(DATAGRAM_SIZE);
-    let emit = |out: &mut Out, d: Bytes| {
-        let mut b = BytesMut::with_capacity(1 + d.len());
-        b.put_u8(DATAGRAM);
-        b.put_slice(&d);
-        push(
-            out,
-            conn,
-            b,
-            SendFlags::UNRELIABLE | SendFlags::NO_NAGLE,
-            DATAGRAM_LANE,
-        );
-    };
+    // The kind byte is written in place: each datagram goes to GNS without a copy.
+    let mut w = DatagramWriter::with_prefix(MAX_DATAGRAM, &[DATAGRAM]);
+    let flags = SendFlags::UNRELIABLE | SendFlags::NO_NAGLE;
     for d in data {
         match w.push(d.topic, d.publisher, &d.payload) {
             Ok(true) => {}
             Ok(false) => {
-                emit(out, w.take().unwrap_or_default());
+                if let Some(v) = w.take_vec() {
+                    push(out, conn, v, flags, DATAGRAM_LANE);
+                }
                 let _ = w.push(d.topic, d.publisher, &d.payload);
             }
             Err(EncodeError::PayloadTooLarge { len, max }) => {
@@ -297,34 +295,68 @@ fn datagrams(out: &mut Out, conn: GnsConnection, data: &[Data]) {
             }
         }
     }
-    if let Some(d) = w.take() {
-        emit(out, d);
+    if let Some(v) = w.take_vec() {
+        push(out, conn, v, flags, DATAGRAM_LANE);
     }
 }
 
 fn topics(out: &mut Out, conn: GnsConnection, reliable: Vec<Data>) {
-    // One stream of frames per topic, in arrival order, then cut into chunks.
+    // Per topic, in arrival order: frames written straight into chunks sized up front, so each
+    // payload is copied once (GNS messages are contiguous buffers).
     let mut order: Vec<TopicAlias> = Vec::new();
-    let mut streams: HashMap<TopicAlias, BytesMut> = HashMap::new();
+    let mut groups: HashMap<TopicAlias, Vec<Data>> = HashMap::new();
     for d in reliable {
-        let s = streams.entry(d.topic).or_insert_with(|| {
-            order.push(d.topic);
-            BytesMut::new()
-        });
-        put_frame_header(s, d.publisher, d.payload.len());
-        s.put_slice(&d.payload);
+        groups
+            .entry(d.topic)
+            .or_insert_with(|| {
+                order.push(d.topic);
+                Vec::new()
+            })
+            .push(d);
     }
+    let mut headers = BytesMut::new();
     for topic in order {
-        let Some(mut s) = streams.remove(&topic) else {
+        let Some(group) = groups.remove(&topic) else {
             continue;
         };
-        while !s.is_empty() {
-            let chunk = s.split_to(s.len().min(MAX_CHUNK));
-            let mut b = BytesMut::with_capacity(chunk.len() + 6);
-            b.put_u8(TOPIC);
-            put_stream_header(&mut b, topic);
-            b.put_slice(&chunk);
-            push(out, conn, b, SendFlags::RELIABLE, lane(topic));
+        headers.clear();
+        let mut ends = Vec::with_capacity(group.len());
+        for d in &group {
+            put_frame_header(&mut headers, d.publisher, d.payload.len());
+            ends.push(headers.len());
+        }
+        let mut left = headers.len() + group.iter().map(|d| d.payload.len()).sum::<usize>();
+        let mut chunk = BytesMut::new();
+        let mut start = 0;
+        for (d, end) in group.iter().zip(ends) {
+            for part in [&headers[start..end], &d.payload[..]] {
+                let mut part = part;
+                while !part.is_empty() {
+                    if chunk.is_empty() {
+                        chunk.reserve(left.min(MAX_CHUNK) + 8);
+                        chunk.put_u8(TOPIC);
+                        put_stream_header(&mut chunk, topic);
+                    }
+                    let n = part.len().min(MAX_CHUNK.saturating_sub(chunk.len()).max(1));
+                    chunk.put_slice(&part[..n]);
+                    part = &part[n..];
+                    left -= n;
+                    if chunk.len() >= MAX_CHUNK {
+                        let full = std::mem::take(&mut chunk);
+                        push(out, conn, Vec::from(full), SendFlags::RELIABLE, lane(topic));
+                    }
+                }
+            }
+            start = end;
+        }
+        if !chunk.is_empty() {
+            push(
+                out,
+                conn,
+                Vec::from(chunk),
+                SendFlags::RELIABLE,
+                lane(topic),
+            );
         }
     }
 }
@@ -361,10 +393,21 @@ impl PollGroup {
         set_group(conn, gns::sys::k_HSteamNetPollGroup_Invalid)
     }
 
-    /// Hands up to `N` received messages to `f`, then releases them. Returns how many.
-    pub fn receive<const N: usize>(&self, mut f: impl FnMut(GnsConnection, &[u8])) -> usize {
+    /// Hands up to `N` received messages to `f` as buffers that own the GNS message (no copy;
+    /// released when the last `Bytes` referencing it drops). Returns how many.
+    pub fn receive_owned<const N: usize>(&self, mut f: impl FnMut(GnsConnection, Bytes)) -> usize {
         let mut msgs = [std::ptr::null_mut::<gns::sys::SteamNetworkingMessage_t>(); N];
-        let max = i32::try_from(N).unwrap_or(i32::MAX);
+        let n = self.fill(&mut msgs);
+        for &m in &msgs[..n] {
+            let msg = OwnedMessage(m);
+            let conn = msg.conn();
+            f(conn, Bytes::from_owner(msg));
+        }
+        n
+    }
+
+    fn fill(&self, msgs: &mut [*mut gns::sys::SteamNetworkingMessage_t]) -> usize {
+        let max = i32::try_from(msgs.len()).unwrap_or(i32::MAX);
         // SAFETY: `msgs` has room for `max` pointers; GNS fills the first `n`.
         let n = unsafe {
             gns::sys::SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnPollGroup(
@@ -374,21 +417,16 @@ impl PollGroup {
                 max,
             )
         };
-        let n = usize::try_from(n).unwrap_or(0).min(N);
+        usize::try_from(n).unwrap_or(0).min(msgs.len())
+    }
+
+    /// Hands up to `N` received messages to `f`, then releases them. Returns how many.
+    pub fn receive<const N: usize>(&self, mut f: impl FnMut(GnsConnection, &[u8])) -> usize {
+        let mut msgs = [std::ptr::null_mut::<gns::sys::SteamNetworkingMessage_t>(); N];
+        let n = self.fill(&mut msgs);
         for &m in &msgs[..n] {
-            // SAFETY: GNS returned `n` valid messages that we own until released below; the
-            // payload is `m_cbSize` bytes at `m_pData` (null only when empty).
-            unsafe {
-                let msg = &*m;
-                let len = usize::try_from(msg.m_cbSize).unwrap_or(0);
-                let payload = if len == 0 || msg.m_pData.is_null() {
-                    &[][..]
-                } else {
-                    std::slice::from_raw_parts(msg.m_pData.cast::<u8>(), len)
-                };
-                f(GnsConnection::from_raw(msg.m_conn), payload);
-                gns::sys::SteamAPI_SteamNetworkingMessage_t_Release(m);
-            }
+            let msg = OwnedMessage(m);
+            f(msg.conn(), msg.as_ref());
         }
         n
     }
@@ -401,6 +439,137 @@ impl Drop for PollGroup {
         unsafe {
             gns::sys::SteamAPI_ISteamNetworkingSockets_DestroyPollGroup(sockets(), self.0);
         }
+    }
+}
+
+/// A received GNS message we own until dropped.
+struct OwnedMessage(*mut gns::sys::SteamNetworkingMessage_t);
+
+// SAFETY: a received message is ours alone (GNS no longer touches it) and may be read and
+// released from any thread.
+#[allow(unsafe_code)]
+unsafe impl Send for OwnedMessage {}
+#[allow(unsafe_code)]
+unsafe impl Sync for OwnedMessage {}
+
+#[allow(unsafe_code)]
+impl OwnedMessage {
+    fn conn(&self) -> GnsConnection {
+        // SAFETY: a valid message from ReceiveMessagesOnPollGroup.
+        GnsConnection::from_raw(unsafe { (*self.0).m_conn })
+    }
+}
+
+#[allow(unsafe_code)]
+impl AsRef<[u8]> for OwnedMessage {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: the payload is `m_cbSize` bytes at `m_pData` (null only when empty), valid
+        // until the message is released in Drop.
+        unsafe {
+            let msg = &*self.0;
+            let len = usize::try_from(msg.m_cbSize).unwrap_or(0);
+            if len == 0 || msg.m_pData.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(msg.m_pData.cast::<u8>(), len)
+            }
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+impl Drop for OwnedMessage {
+    fn drop(&mut self) {
+        // SAFETY: released exactly once.
+        unsafe { gns::sys::SteamAPI_SteamNetworkingMessage_t_Release(self.0) }
+    }
+}
+
+/// A connection's bounded inbox, filled by a polling thread from a [`PollGroup`]. When full,
+/// the connection leaves the group: GNS holds its messages, its receive buffer fills and drops
+/// packets, and the peer's send buffer backs up, as flow control would. The polling thread
+/// calls [`Inbox::resume`] each pass to drain what was spilled and rejoin the group.
+#[derive(Debug)]
+pub struct Inbox<T> {
+    conn: GnsConnection,
+    tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<T>>>,
+    /// Already received while full: at most one receive batch.
+    spill: std::sync::Mutex<std::collections::VecDeque<T>>,
+    paused: std::sync::atomic::AtomicBool,
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl<T> Inbox<T> {
+    /// An inbox of `capacity` messages for `conn`, and its receiving end.
+    #[must_use]
+    pub fn new(conn: GnsConnection, capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<T>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(2));
+        let inbox = Self {
+            conn,
+            tx: std::sync::Mutex::new(Some(tx)),
+            spill: std::sync::Mutex::default(),
+            paused: std::sync::atomic::AtomicBool::new(false),
+        };
+        (inbox, rx)
+    }
+
+    /// Queues a message; past a full inbox, spills it and takes the connection out of `group`.
+    pub fn push(&self, msg: T, group: &PollGroup) {
+        use tokio::sync::mpsc::error::TrySendError;
+        let tx = lock(&self.tx);
+        let Some(tx) = tx.as_ref() else { return };
+        let mut spill = lock(&self.spill);
+        let msg = if spill.is_empty() {
+            match tx.try_send(msg) {
+                Ok(()) | Err(TrySendError::Closed(_)) => return,
+                Err(TrySendError::Full(m)) => m,
+            }
+        } else {
+            msg
+        };
+        spill.push_back(msg);
+        if !self.paused.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            group.remove(self.conn);
+        }
+    }
+
+    /// Moves spilled messages to the inbox and rejoins `group` once half of it is free.
+    pub fn resume(&self, group: &PollGroup) {
+        use tokio::sync::mpsc::error::TrySendError;
+        if !self.paused.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(tx) = lock(&self.tx).clone() else {
+            return;
+        };
+        let mut spill = lock(&self.spill);
+        while let Some(m) = spill.pop_front() {
+            if let Err(e) = tx.try_send(m) {
+                if let TrySendError::Full(m) = e {
+                    spill.push_front(m);
+                }
+                return;
+            }
+        }
+        if tx.capacity() >= tx.max_capacity() / 2 {
+            self.paused
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            group.add(self.conn);
+        }
+    }
+
+    /// Ends the inbox: the receiver sees it end after what is queued. False if already closed.
+    pub fn close(&self) -> bool {
+        lock(&self.tx).take().is_some()
+    }
+
+    /// True once [`close`](Self::close) was called.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        lock(&self.tx).is_none()
     }
 }
 
@@ -556,6 +725,36 @@ mod tests {
         assert!(r.topics.is_empty());
         assert!(r.feed(Bytes::new()).is_err());
         assert!(r.feed(Bytes::from_static(&[9])).is_err());
+    }
+
+    #[test]
+    fn inbox_spills_in_order_and_resumes() {
+        let group = PollGroup::new(init().unwrap()).unwrap();
+        // An invalid handle: GNS refuses the group moves, the inbox logic is what's tested.
+        let (inbox, mut rx) = Inbox::new(GnsConnection::from_raw(0), 2);
+        for i in 0..5 {
+            inbox.push(i, &group);
+        }
+        // Two queued, three spilled; resume moves none until the receiver makes room.
+        inbox.resume(&group);
+        let got: Vec<_> = (0..2).map(|_| rx.try_recv().unwrap()).collect();
+        assert_eq!(got, [0, 1]);
+        assert!(rx.try_recv().is_err());
+        inbox.resume(&group);
+        inbox.push(5, &group); // behind the spill, not ahead of it
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            match rx.try_recv() {
+                Ok(v) => got.push(v),
+                Err(_) => inbox.resume(&group),
+            }
+        }
+        assert_eq!(got, [2, 3, 4, 5]);
+        assert!(inbox.close());
+        assert!(!inbox.close());
+        assert!(inbox.is_closed());
+        inbox.push(6, &group);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
