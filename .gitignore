@@ -4,3 +4,6 @@
 /fuzz/artifacts
 *.pem
 /examples/bevy-demo/target
+
+# Research papers (not part of the repository)
+*.pdf
