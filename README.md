@@ -33,6 +33,7 @@ libclang-dev`).
 [gns]
 listen = "0.0.0.0:4434"   # GNS cannot use port 0
 insecure = true           # required: without Steam, GNS connections are unauthenticated
+poll_us = 200             # polling interval: GNS has no wakeup (0 = busy polling)
 ```
 
 ```sh
@@ -42,7 +43,8 @@ cargo run --release -p pubsub-loadgen --features gns -- --transport gns --server
 
 Clients pick it with `ClientConfig::transport = Transport::Gns`. Current limits: all traffic
 shares one GNS lane (GNS 1.6.0 drops connections that mix lanes and unreliable messages), so a
-loss stalls every reliable topic; receive polling adds up to 0.2 ms.
+loss stalls every reliable topic; receive polling adds up to `poll_us` (clients:
+`pubsub_client::set_gns_poll_interval`, loadgen `--gns-poll-us`).
 
 ## Load testing
 

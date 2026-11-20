@@ -69,6 +69,14 @@ pub struct GnsConfig {
     /// anyone on the path can impersonate the broker. For benchmarks and trusted networks.
     #[serde(default)]
     pub insecure: bool,
+    /// Microseconds the polling thread sleeps after an empty pass (GNS has no wakeup to wait
+    /// on): shorter cuts latency, costs idle CPU; 0 polls without sleeping.
+    #[serde(default = "default_poll_us")]
+    pub poll_us: u64,
+}
+
+fn default_poll_us() -> u64 {
+    200
 }
 
 /// TLS certificate source.

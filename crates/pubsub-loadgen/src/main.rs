@@ -20,6 +20,9 @@ struct Args {
     /// `quic`, or `gns` (needs the `gns` cargo feature and a broker GNS listener).
     #[arg(long, default_value = "quic", value_parser = ["quic", "gns"])]
     transport: String,
+    /// GNS polling interval in microseconds (0 = busy polling).
+    #[arg(long, default_value_t = 200)]
+    gns_poll_us: u64,
     /// Broker certificate (DER), e.g. written by `pubsub-server --dev --dev-cert-out`. Required
     /// with QUIC.
     #[arg(long)]
@@ -83,6 +86,8 @@ fn cpu(pid: u32) -> Option<String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let a = Args::parse();
+    #[cfg(feature = "gns")]
+    pubsub_client::set_gns_poll_interval(Duration::from_micros(a.gns_poll_us));
     let transport = if a.transport == "gns" {
         Transport::Gns
     } else {

@@ -22,9 +22,6 @@ use crate::client::{
 };
 use crate::{ClientConfig, Error};
 
-/// How long the polling thread sleeps when nothing arrived.
-/// shortcut: adds up to this much receive latency; GNS has no wakeup to wait on.
-const POLL_IDLE: Duration = Duration::from_micros(200);
 /// Messages taken from the poll group per call.
 const RECV_BATCH: usize = 256;
 /// Messages waiting for a client's task. When full, the connection leaves the poll group:
@@ -196,7 +193,7 @@ fn poll(global: &GnsGlobal, d: &Driver) {
         });
         drop(conns);
         if busy == 0 {
-            std::thread::sleep(POLL_IDLE);
+            pubsub_net::gns::poll_idle();
         }
     }
 }

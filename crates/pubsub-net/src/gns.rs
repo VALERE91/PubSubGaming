@@ -76,11 +76,39 @@ pub fn init() -> Result<&'static GnsGlobal, String> {
         (Cfg::k_ESteamNetworkingConfig_RecvBufferMessages, 1 << 20),
         // 2 = neither attempt nor require authentication (no certificate without Steam).
         (Cfg::k_ESteamNetworkingConfig_IP_AllowWithoutAuth, 2),
+        // The send loop already batches (linger); GNS's own Nagle (5 ms by default) would only
+        // delay reliable messages further.
+        (Cfg::k_ESteamNetworkingConfig_NagleTime, 0),
     ] {
         u.set_global_config_value(what, GnsConfig::Int32(value))
             .map_err(|e| format!("GNS setting {what:?}: {e:?}"))?;
     }
     Ok(global)
+}
+
+/// Microseconds GNS polling threads sleep after an empty pass (0 = busy polling).
+static POLL_IDLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(200);
+
+/// Sets how long GNS polling threads (broker and clients) sleep after an empty pass. GNS has
+/// no wakeup to wait on: a shorter interval cuts receive latency and costs idle CPU; zero
+/// polls without sleeping. Default 200 µs.
+pub fn set_poll_interval(interval: Duration) {
+    let us = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
+    POLL_IDLE_US.store(us, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The polling interval set by [`set_poll_interval`].
+#[must_use]
+pub fn poll_interval() -> Duration {
+    Duration::from_micros(POLL_IDLE_US.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What a polling thread does after an empty pass: sleep for [`poll_interval`], or spin.
+pub fn poll_idle() {
+    match poll_interval() {
+        Duration::ZERO => std::hint::spin_loop(),
+        d => std::thread::sleep(d),
+    }
 }
 
 /// Declares this side's lanes on a new connection: control, datagrams, then the topic lanes.

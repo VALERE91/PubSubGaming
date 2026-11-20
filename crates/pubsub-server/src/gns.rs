@@ -29,10 +29,6 @@ use crate::metrics::Metrics;
 use crate::peer::{Link, Peer};
 use crate::server::State;
 
-/// How long the polling thread sleeps when nothing arrived. GNS has no wakeup to wait on.
-/// shortcut: adds up to this much receive latency; switch to GNS's poll-group wait if the
-/// bindings expose one.
-const POLL_IDLE: Duration = Duration::from_micros(200);
 /// Messages taken per receive call.
 const RECV_BATCH: usize = 256;
 
@@ -108,6 +104,7 @@ impl Listener {
             ));
         }
         let global = pubsub_net::gns::init().map_err(Error::Gns)?;
+        pubsub_net::gns::set_poll_interval(Duration::from_micros(config.poll_us));
         let socket = GnsSocket::new(global)
             .listen(config.listen.ip(), config.listen.port())
             .map_err(|e| Error::Gns(format!("listening on {}: {e:?}", config.listen)))?;
@@ -152,7 +149,7 @@ impl Poller {
             global.poll_callbacks();
             self.events();
             if self.messages() == 0 {
-                std::thread::sleep(POLL_IDLE);
+                pubsub_net::gns::poll_idle();
             }
         }
         let conns: Vec<_> = lock(&self.routes).drain().map(|(c, _)| c).collect();
