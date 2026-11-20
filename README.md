@@ -84,3 +84,11 @@ player windows that draw **only the topics relevancy subscribed them to**.
   discovered, red ring = topic lost. Nothing outside the radius is ever received.
 - God view: every entity, each player's radius, and lines to the topics the broker actually
   subscribed that player to (each client reports its set on `seen/<id>`).
+
+## Arena 3D
+
+`examples/arena-3d` is a third-person shooter (Bevy, Kenney models) replicated with topic
+hierarchies: one placed root per player, children for state, health (level of detail) and
+shots. It has client prediction, interpolation, a QUIC/GNS switch, and headless bots that
+write JSON resource reports, so it doubles as the engine workload for transport comparisons.
+See [its README](examples/arena-3d/README.md); `./examples/arena-3d/run.sh` starts it.

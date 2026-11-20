@@ -1,0 +1,367 @@
+//! Authoritative arena server, headless, 30 Hz.
+//!
+//! For each player that connects it creates the player's topic subtree (see the crate docs),
+//! then every tick: applies one queued input per player, moves them, resolves shots, publishes
+//! states, and moves each player's root topic and client position in the broker. One
+//! placement update per player moves its whole subtree.
+//!
+//! Usage: `arena-server --token secret [--transport quic|gns] [--broker addr] [--cert cert.der]`
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use arena_3d::{
+    COOLDOWN, DAMAGE, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, Spawn, State, TICK_HZ,
+    TopicKind, Vec2, arena, client_config, forward, placement, position, ray, ray_hits,
+    spawn_point, step,
+};
+use pubsub_client::{
+    ClientEvent, ClientId, Placement, Reliability, Reply, Request, RequestId, Role, SyncClient,
+    TopicAlias, TopicFilter, TopicName,
+};
+
+/// Inputs queued beyond this are dropped (oldest first) to bound input latency.
+const MAX_QUEUED: usize = 4;
+
+/// The player's topics, in creation order.
+const ROOT: usize = 0;
+const STATE: usize = 1;
+const LIFE: usize = 2;
+const SHOT: usize = 3;
+const INPUT: usize = 4;
+
+struct Player {
+    topics: [Option<TopicAlias>; 5],
+    /// All topics exist and the player is in the game.
+    ready: bool,
+    pos: Vec2,
+    yaw: f32,
+    inputs: VecDeque<Input>,
+    last: Input,
+    moving: bool,
+    life: Life,
+    cooldown: f32,
+    /// Seconds until respawn, while dead.
+    dead_for: Option<f32>,
+}
+
+struct Server {
+    net: SyncClient,
+    map: Vec<Obstacle>,
+    rng: Rng,
+    tick: u32,
+    players: HashMap<ClientId, Player>,
+    /// Topic creations in flight: which player and slot each reply fills.
+    pending: HashMap<RequestId, (ClientId, usize)>,
+    /// Input topic -> its player.
+    inputs: HashMap<TopicAlias, ClientId>,
+    feed: TopicAlias,
+}
+
+fn main() {
+    let net = SyncClient::connect(client_config(Role::DedicatedServer), 2)
+        .expect("connecting to the broker (is it running, and is --token in server_tokens?)");
+    net.call(Request::Subscribe {
+        filter: TopicFilter::new("input/#").expect("valid filter"),
+    })
+    .expect("subscribe to inputs");
+    let feed = net
+        .create_topic(
+            TopicName::new(TopicKind::Feed.name()).expect("valid name"),
+            Reliability::Reliable,
+            Placement::None,
+        )
+        .expect("create the feed");
+    let mut s = Server {
+        net,
+        map: arena(),
+        rng: Rng::new(0x5eed),
+        tick: 0,
+        players: HashMap::new(),
+        pending: HashMap::new(),
+        inputs: HashMap::new(),
+        feed,
+    };
+    println!("arena server up, {} obstacles", s.map.len());
+    let period = Duration::from_secs_f64(1.0 / TICK_HZ);
+    let mut deadline = Instant::now();
+    let mut events = Vec::new();
+    let mut report = Instant::now();
+    loop {
+        events.clear();
+        s.net.poll_events(&mut events);
+        for e in events.drain(..) {
+            if !s.handle(e) {
+                eprintln!("broker connection lost");
+                std::process::exit(1);
+            }
+        }
+        s.simulate();
+        if report.elapsed() >= Duration::from_secs(10) {
+            report = Instant::now();
+            let ready = s.players.values().filter(|p| p.ready).count();
+            println!("tick {}: {ready} players", s.tick);
+        }
+        deadline += period;
+        match deadline.checked_duration_since(Instant::now()) {
+            Some(d) => std::thread::sleep(d),
+            // Overloaded: do not try to catch up in a burst.
+            None => deadline = Instant::now(),
+        }
+    }
+}
+
+impl Server {
+    /// Returns false once the broker connection is gone.
+    fn handle(&mut self, e: ClientEvent) -> bool {
+        match e {
+            ClientEvent::ClientConnected {
+                client,
+                role: Role::Player,
+            } => self.join(client),
+            ClientEvent::ClientDisconnected { client } => self.leave(client),
+            ClientEvent::Reply { request, result } => {
+                let Some((client, slot)) = self.pending.remove(&request) else {
+                    return true;
+                };
+                match result {
+                    Ok(Reply::TopicCreated(t)) => self.created(client, slot, t),
+                    Ok(Reply::Ok) => {}
+                    Err((code, reason)) => eprintln!("player {}: {code:?} {reason}", client.0),
+                }
+            }
+            ClientEvent::Message(m) => {
+                if let (Some(c), Some(i)) = (self.inputs.get(&m.topic), Input::decode(&m.payload))
+                    && let Some(p) = self.players.get_mut(c)
+                    && i.seq > p.inputs.back().unwrap_or(&p.last).seq
+                {
+                    p.inputs.push_back(i);
+                    while p.inputs.len() > MAX_QUEUED {
+                        p.inputs.pop_front();
+                    }
+                }
+            }
+            ClientEvent::Disconnected { .. } => return false,
+            _ => {}
+        }
+        true
+    }
+
+    fn join(&mut self, client: ClientId) {
+        let pos = spawn_point(&self.map, &mut self.rng);
+        let topics = [
+            (
+                TopicKind::Root(client),
+                Reliability::Reliable,
+                Placement::World(placement(pos)),
+            ),
+            (
+                TopicKind::State(client),
+                Reliability::Unreliable,
+                Placement::None,
+            ),
+            (
+                TopicKind::Life(client),
+                Reliability::Reliable,
+                Placement::Radius(arena_3d::LIFE_RADIUS),
+            ),
+            (
+                TopicKind::Shot(client),
+                Reliability::Reliable,
+                Placement::None,
+            ),
+            (
+                TopicKind::Input(client),
+                Reliability::Unreliable,
+                Placement::None,
+            ),
+        ];
+        // Pipelined: replies arrive as events, the tick loop never waits on the network.
+        for (slot, (kind, reliability, placement)) in topics.into_iter().enumerate() {
+            let request = Request::CreateTopic {
+                name: TopicName::new(kind.name()).expect("valid name"),
+                reliability,
+                placement,
+            };
+            if let Ok(id) = self.net.send_request(request) {
+                self.pending.insert(id, (client, slot));
+            }
+        }
+        let _ = self.net.set_client_position(client, position(pos));
+        self.players.insert(
+            client,
+            Player {
+                topics: [None; 5],
+                ready: false,
+                pos,
+                yaw: self.rng.range(0.0, std::f32::consts::TAU),
+                inputs: VecDeque::new(),
+                last: Input::default(),
+                moving: false,
+                life: Life {
+                    hp: 100,
+                    ..Life::default()
+                },
+                cooldown: 0.0,
+                dead_for: None,
+            },
+        );
+    }
+
+    fn created(&mut self, client: ClientId, slot: usize, topic: TopicAlias) {
+        let Some(p) = self.players.get_mut(&client) else {
+            // Left before its topics existed.
+            let _ = self.net.send_request(Request::DeleteTopic { topic });
+            return;
+        };
+        p.topics[slot] = Some(topic);
+        match slot {
+            ROOT => {
+                let spawn = Spawn {
+                    #[allow(clippy::cast_possible_truncation)]
+                    hue: (client.0 * 67 % 360) as u16,
+                    name: format!("P{}", client.0),
+                };
+                let _ = self.net.publish(topic, spawn.encode());
+            }
+            LIFE => {
+                let _ = self.net.publish(topic, p.life.encode());
+            }
+            INPUT => {
+                self.inputs.insert(topic, client);
+                let _ = self
+                    .net
+                    .send_request(Request::SubscribeClient { client, topic });
+                let _ = self.net.send_request(Request::SubscribeClient {
+                    client,
+                    topic: self.feed,
+                });
+            }
+            _ => {}
+        }
+        p.ready = p.topics.iter().all(Option::is_some);
+    }
+
+    fn leave(&mut self, client: ClientId) {
+        let Some(p) = self.players.remove(&client) else {
+            return;
+        };
+        // Deleting the root removes the subtree from everyone; children go too.
+        for topic in p.topics.into_iter().flatten() {
+            self.inputs.remove(&topic);
+            let _ = self.net.send_request(Request::DeleteTopic { topic });
+        }
+    }
+
+    fn simulate(&mut self) {
+        self.tick += 1;
+        let dt = arena_3d::DT;
+        let mut shots = Vec::new();
+        for (&id, p) in &mut self.players {
+            if !p.ready {
+                continue;
+            }
+            // One input per tick; on a gap the last one repeats (and is not re-acked).
+            if let Some(i) = p.inputs.pop_front() {
+                p.last = i;
+            }
+            p.cooldown = (p.cooldown - dt).max(0.0);
+            if let Some(t) = &mut p.dead_for {
+                *t -= dt;
+                p.moving = false;
+                continue;
+            }
+            p.yaw = p.last.yaw;
+            let to = step(&self.map, p.pos, p.last.mv, p.yaw);
+            p.moving = to.distance_squared(p.pos) > 1e-6;
+            p.pos = to;
+            if p.last.fire && p.cooldown == 0.0 {
+                p.cooldown = COOLDOWN;
+                shots.push((id, p.pos, forward(p.yaw)));
+            }
+        }
+        for (shooter, from, dir) in shots {
+            self.shoot(shooter, from, dir);
+        }
+        self.respawn();
+        for p in self.players.values().filter(|p| p.ready) {
+            let (Some(root), Some(state)) = (p.topics[ROOT], p.topics[STATE]) else {
+                continue;
+            };
+            let s = State {
+                tick: self.tick,
+                ack: p.last.seq,
+                pos: p.pos,
+                yaw: p.yaw,
+                moving: p.moving,
+                dead: p.dead_for.is_some(),
+            };
+            let _ = self.net.publish(state, s.encode());
+            let _ = self.net.set_topic_placement(root, placement(p.pos));
+        }
+        for (&id, p) in &self.players {
+            let _ = self.net.set_client_position(id, position(p.pos));
+        }
+    }
+
+    /// Hitscan from the shooter's server-side position.
+    // shortcut: no lag compensation (shots use current positions, not what the shooter saw);
+    // add rewind if the game is used to study fairness rather than transport costs.
+    fn shoot(&mut self, shooter: ClientId, from: Vec2, dir: Vec2) {
+        let wall = ray(&self.map, from, dir, RANGE);
+        let victim = self
+            .players
+            .iter()
+            .filter(|(id, p)| **id != shooter && p.ready && p.dead_for.is_none())
+            .filter_map(|(id, p)| Some((*id, ray_hits(from, dir, p.pos)?)))
+            .filter(|&(_, t)| t < wall)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let dist = victim.map_or(wall, |v| v.1);
+        let shot = arena_3d::Shot {
+            tick: self.tick,
+            from,
+            to: from + dir * dist,
+            hit: victim.is_some(),
+        };
+        if let Some(t) = self.players[&shooter].topics[SHOT] {
+            let _ = self.net.publish(t, shot.encode());
+        }
+        let Some((vid, _)) = victim else { return };
+        let v = self.players.get_mut(&vid).expect("victim exists");
+        v.life.hp = v.life.hp.saturating_sub(DAMAGE);
+        let killed = v.life.hp == 0;
+        if killed {
+            v.life.deaths += 1;
+            v.dead_for = Some(RESPAWN);
+        }
+        let vlife = (v.topics[LIFE], v.life);
+        if let (Some(t), life) = vlife {
+            let _ = self.net.publish(t, life.encode());
+        }
+        if killed {
+            let s = self.players.get_mut(&shooter).expect("shooter exists");
+            s.life.kills += 1;
+            if let Some(t) = s.topics[LIFE] {
+                let _ = self.net.publish(t, s.life.encode());
+            }
+            let kill = Kill {
+                killer: shooter,
+                victim: vid,
+            };
+            let _ = self.net.publish(self.feed, kill.encode());
+        }
+    }
+
+    fn respawn(&mut self) {
+        for p in self.players.values_mut() {
+            if p.dead_for.is_some_and(|t| t <= 0.0) {
+                p.dead_for = None;
+                p.pos = spawn_point(&self.map, &mut self.rng);
+                p.life.hp = 100;
+                if let Some(t) = p.topics[LIFE] {
+                    let _ = self.net.publish(t, p.life.encode());
+                }
+            }
+        }
+    }
+}
