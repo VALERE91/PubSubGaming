@@ -115,6 +115,12 @@ impl SyncClient {
         self.client.set_topic_placement(topic, placement)
     }
 
+    /// See [`Client::stats`].
+    #[must_use]
+    pub fn stats(&self) -> Option<quinn::ConnectionStats> {
+        self.client.stats()
+    }
+
     /// Closes the connection.
     pub fn close(&self) {
         self.client.close();
