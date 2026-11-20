@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use pubsub_proto::{
-    ClientId, Position, Reliability, Request, RequestId, TopicAlias, TopicInfo, TopicName,
-    WorldPlacement,
+    ClientId, Placement, Position, Reliability, Request, RequestId, TopicAlias, TopicInfo,
+    TopicName, WorldPlacement,
 };
 
 use crate::{Client, ClientConfig, ClientEvent, Error, PublishError, Reply};
@@ -89,10 +89,10 @@ impl SyncClient {
         &self,
         name: TopicName,
         reliability: Reliability,
-        world: Option<WorldPlacement>,
+        placement: impl Into<Placement>,
     ) -> Result<TopicAlias, Error> {
         self.runtime
-            .block_on(self.client.create_topic(name, reliability, world))
+            .block_on(self.client.create_topic(name, reliability, placement))
     }
 
     /// See [`Client::set_client_position`].

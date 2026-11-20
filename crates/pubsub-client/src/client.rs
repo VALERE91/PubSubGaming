@@ -8,8 +8,8 @@ use bytes::{Bytes, BytesMut};
 use pubsub_net::{Data, Outbox};
 use pubsub_proto::{
     ClientId, ClientMessage, ClientSession, Entity, ErrorCode, Event, FrameReader, Message,
-    Position, PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage, TopicAlias,
-    TopicInfo, TopicName, TopicStreamReader, WorldPlacement, read_datagram, varint,
+    Placement, Position, PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage,
+    TopicAlias, TopicInfo, TopicName, TopicStreamReader, WorldPlacement, read_datagram, varint,
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -345,12 +345,12 @@ impl Client {
         &self,
         name: TopicName,
         reliability: Reliability,
-        world: Option<WorldPlacement>,
+        placement: impl Into<Placement>,
     ) -> Result<TopicAlias, Error> {
         let request = Request::CreateTopic {
             name,
             reliability,
-            world,
+            placement: placement.into(),
         };
         match self.call(request).await? {
             Reply::TopicCreated(topic) => Ok(topic),

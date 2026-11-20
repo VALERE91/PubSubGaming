@@ -19,8 +19,8 @@ use std::time::Duration;
 use bytes::Bytes;
 pub use client::{Client, ClientEvent, Reply};
 pub use pubsub_proto::{
-    ClientId, ErrorCode, Message, Position, Reliability, Request, RequestId, Role, SessionError,
-    TopicAlias, TopicFilter, TopicInfo, TopicName, WorldPlacement,
+    ClientId, ErrorCode, Message, Placement, Position, Reliability, Request, RequestId, Role,
+    SessionError, TopicAlias, TopicFilter, TopicInfo, TopicName, WorldPlacement,
 };
 /// Re-exported for [`Client::connect_on`].
 pub use quinn;

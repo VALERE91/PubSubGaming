@@ -32,12 +32,12 @@ pub use positions::{
 };
 pub use session::{ClientSession, Event, Input, ServerSession, SessionError, TopicInfo};
 pub use types::{
-    ClientId, MAX_TOPIC_LEN, Message, Position, Reliability, Role, TopicAlias, TopicFilter,
-    TopicName, WorldPlacement,
+    ClientId, MAX_TOPIC_LEN, Message, Placement, Position, Reliability, Role, TopicAlias,
+    TopicFilter, TopicName, WorldPlacement,
 };
 
 /// Protocol version carried in the handshake. Peers with a different version are rejected.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// TLS ALPN identifier negotiated by QUIC connections.
 pub const ALPN: &[u8] = b"pubsub/1";

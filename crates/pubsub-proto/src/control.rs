@@ -10,10 +10,10 @@ use std::num::NonZeroU32;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::types::{get_str, get_u8, put_str};
+use crate::types::{get_str, put_str};
 use crate::{
-    ClientId, DecodeError, Limits, Reliability, Role, TopicAlias, TopicFilter, TopicName,
-    WorldPlacement, varint,
+    ClientId, DecodeError, Limits, Placement, Reliability, Role, TopicAlias, TopicFilter,
+    TopicName, varint,
 };
 
 /// Client-chosen request identifier, echoed in the response. Never zero: `0` on the wire
@@ -104,8 +104,8 @@ pub enum Request {
         name: TopicName,
         /// Immutable delivery mode.
         reliability: Reliability,
-        /// `Some` for world-based topics.
-        world: Option<WorldPlacement>,
+        /// Relevancy placement (see [`Placement`]).
+        placement: Placement,
     },
     /// Delete a topic. Subscribers get [`ServerMessage::TopicLost`].
     DeleteTopic {
@@ -315,17 +315,11 @@ impl ClientMessage {
                 Request::CreateTopic {
                     name,
                     reliability,
-                    world,
+                    placement,
                 } => {
                     put_str(b, name.as_str());
                     reliability.encode(b);
-                    match world {
-                        None => b.put_u8(0),
-                        Some(w) => {
-                            b.put_u8(1);
-                            w.encode(b);
-                        }
-                    }
+                    placement.encode(b);
                 }
                 Request::DeleteTopic { topic } => put_alias(b, *topic),
                 Request::SubscribeClient { client, topic }
@@ -371,16 +365,7 @@ impl ClientMessage {
             id::CREATE_TOPIC => Request::CreateTopic {
                 name: TopicName::decode(b)?,
                 reliability: Reliability::decode(b)?,
-                world: match get_u8(b)? {
-                    0 => None,
-                    1 => Some(WorldPlacement::decode(b)?),
-                    v => {
-                        return Err(DecodeError::InvalidValue {
-                            what: "world flag",
-                            value: v.into(),
-                        });
-                    }
-                },
+                placement: Placement::decode(b)?,
             },
             id::DELETE_TOPIC => Request::DeleteTopic {
                 topic: TopicAlias::decode(b)?,
@@ -632,9 +617,17 @@ pub(crate) mod tests {
             })
         }
 
-        pub(crate) fn placement() -> impl Strategy<Value = WorldPlacement> {
+        pub(crate) fn placement() -> impl Strategy<Value = crate::WorldPlacement> {
             (position(), 0.001f32..1.0e5)
-                .prop_map(|(position, radius)| WorldPlacement { position, radius })
+                .prop_map(|(position, radius)| crate::WorldPlacement { position, radius })
+        }
+
+        fn any_placement() -> impl Strategy<Value = Placement> {
+            prop_oneof![
+                Just(Placement::None),
+                placement().prop_map(Placement::World),
+                (0.001f32..1.0e5).prop_map(Placement::Radius),
+            ]
         }
 
         fn reliability() -> impl Strategy<Value = Reliability> {
@@ -643,11 +636,13 @@ pub(crate) mod tests {
 
         fn request() -> impl Strategy<Value = Request> {
             prop_oneof![
-                (name(), reliability(), proptest::option::of(placement())).prop_map(
-                    |(name, reliability, world)| Request::CreateTopic {
-                        name,
-                        reliability,
-                        world
+                (name(), reliability(), any_placement()).prop_map(
+                    |(name, reliability, placement)| {
+                        Request::CreateTopic {
+                            name,
+                            reliability,
+                            placement,
+                        }
                     }
                 ),
                 alias().prop_map(|topic| Request::DeleteTopic { topic }),

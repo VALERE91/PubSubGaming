@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use pubsub_client::{
-    Client, ClientConfig, ClientEvent, Error, ErrorCode, Position, PublishError, Reliability,
-    Reply, Request, Role, SyncClient, TopicAlias, TopicFilter, TopicName, WorldPlacement,
+    Client, ClientConfig, ClientEvent, Error, ErrorCode, Placement, Position, PublishError,
+    Reliability, Reply, Request, Role, SyncClient, TopicAlias, TopicFilter, TopicName,
+    WorldPlacement,
 };
 use pubsub_server::{Config, Server};
 use rustls::pki_types::CertificateDer;
@@ -399,4 +400,126 @@ async fn servers_exceed_the_player_stream_cap() {
     timeout(Duration::from_secs(30), run)
         .await
         .expect("stalled at the stream cap");
+}
+
+/// Waits until every topic in `want` was discovered (`lost` = false) or lost, in any order
+/// (they come from different shards); panics if a topic in `forbid` is discovered meanwhile.
+async fn expect(c: &mut Client, lost: bool, want: &[TopicAlias], forbid: &[TopicAlias]) {
+    let mut left: Vec<TopicAlias> = want.to_vec();
+    while !left.is_empty() {
+        match next(c).await {
+            ClientEvent::TopicDiscovered { topic, .. } if !lost || forbid.contains(&topic) => {
+                assert!(!forbid.contains(&topic), "{topic:?} discovered too early");
+                left.retain(|t| *t != topic);
+            }
+            ClientEvent::TopicLost { topic } if lost => left.retain(|t| *t != topic),
+            _ => {}
+        }
+    }
+}
+
+/// An entity as a topic subtree: only the root is placed; plain children follow it, a child
+/// with its own radius is a level of detail, children created later join, and deleting the
+/// root takes its children away.
+#[tokio::test]
+async fn hierarchical_relevancy() {
+    let b = broker();
+    let server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut player = Client::connect(config(&b, Role::Player)).await.unwrap();
+    let root = server
+        .create_topic(
+            name("P7"),
+            Reliability::Reliable,
+            WorldPlacement {
+                position: pos(0.0),
+                radius: 100.0,
+            },
+        )
+        .await
+        .unwrap();
+    let transform = server
+        .create_topic(name("P7/Transform/Position"), Reliability::Unreliable, None)
+        .await
+        .unwrap();
+    let life = server
+        .create_topic(
+            name("P7/Life"),
+            Reliability::Reliable,
+            Placement::Radius(30.0),
+        )
+        .await
+        .unwrap();
+
+    // In the root's radius, outside Life's: the root and its plain child, not Life.
+    server.set_client_position(player.id(), pos(50.0)).unwrap();
+    expect(&mut player, false, &[root, transform], &[life]).await;
+    // Close enough for Life.
+    server.set_client_position(player.id(), pos(10.0)).unwrap();
+    expect(&mut player, false, &[life], &[]).await;
+    // A child created later reaches players already in range.
+    let score = server
+        .create_topic(name("P7/Score"), Reliability::Reliable, None)
+        .await
+        .unwrap();
+    expect(&mut player, false, &[score], &[]).await;
+    server.publish(life, "hp").unwrap();
+    assert_eq!(message(&mut player).await.payload, "hp");
+
+    // The entity moves away: everything goes, Life's position followed the root's.
+    server
+        .set_topic_placement(
+            root,
+            WorldPlacement {
+                position: pos(1000.0),
+                radius: 100.0,
+            },
+        )
+        .unwrap();
+    expect(&mut player, true, &[root, transform, life, score], &[]).await;
+
+    // Back in range, then the root is deleted: its children go with it.
+    server
+        .set_topic_placement(
+            root,
+            WorldPlacement {
+                position: pos(0.0),
+                radius: 100.0,
+            },
+        )
+        .unwrap();
+    expect(&mut player, false, &[root, transform, life, score], &[]).await;
+    server
+        .call(Request::DeleteTopic { topic: root })
+        .await
+        .unwrap();
+    expect(&mut player, true, &[root, transform, life, score], &[]).await;
+}
+
+/// Children created before their root is placed attach when it appears.
+#[tokio::test]
+async fn children_attach_to_a_root_placed_later() {
+    let b = broker();
+    let server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut player = Client::connect(config(&b, Role::Player)).await.unwrap();
+    server.set_client_position(player.id(), pos(0.0)).unwrap();
+    let hp = server
+        .create_topic(name("E1/Hp"), Reliability::Reliable, None)
+        .await
+        .unwrap();
+    let root = server
+        .create_topic(
+            name("E1"),
+            Reliability::Reliable,
+            WorldPlacement {
+                position: pos(1.0),
+                radius: 10.0,
+            },
+        )
+        .await
+        .unwrap();
+    expect(&mut player, false, &[root, hp], &[]).await;
 }

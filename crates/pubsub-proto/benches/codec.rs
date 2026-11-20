@@ -86,7 +86,7 @@ fn control(c: &mut Criterion) {
         request: Request::CreateTopic {
             name: TopicName::new("world/zone3/npc42").unwrap(),
             reliability: Reliability::Unreliable,
-            world: None,
+            placement: pubsub_proto::Placement::None,
         },
     };
     let mut buf = BytesMut::new();

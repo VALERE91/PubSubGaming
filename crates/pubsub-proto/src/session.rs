@@ -533,7 +533,7 @@ mod tests {
         Request::CreateTopic {
             name: name(n),
             reliability,
-            world: None,
+            placement: crate::Placement::None,
         }
     }
 

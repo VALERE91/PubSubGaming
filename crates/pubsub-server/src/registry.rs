@@ -2,16 +2,19 @@
 //! only (no data path). Pure state, guarded by one async mutex in the server so that
 //! registry changes and the shard commands they produce are ordered together.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use pubsub_proto::{ClientId, Reliability, TopicAlias, TopicFilter, TopicName};
+use pubsub_proto::{ClientId, Placement, Reliability, TopicAlias, TopicFilter, TopicName};
 
 /// Immutable topic attributes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TopicMeta {
     pub(crate) name: TopicName,
     pub(crate) reliability: Reliability,
+    /// Placed in the world: roots its subtree for relevancy.
     pub(crate) world: bool,
+    /// Own relevancy radius around an inherited position (level of detail).
+    pub(crate) radius: Option<f32>,
 }
 
 /// Result of [`Registry::create`].
@@ -21,13 +24,14 @@ pub(crate) enum Created {
     New(TopicAlias),
     /// Same name and attributes already existed.
     Existing(TopicAlias),
-    /// Same name with a different reliability or world-basedness.
+    /// Same name with a different reliability or placement kind.
     Mismatch,
 }
 
 #[derive(Debug)]
 pub(crate) struct Registry {
-    names: HashMap<TopicName, TopicAlias>,
+    /// Sorted, so a topic's descendants (`name/...`) are one range.
+    names: BTreeMap<String, TopicAlias>,
     topics: HashMap<TopicAlias, TopicMeta>,
     last_alias: u32,
     filters: HashMap<ClientId, Vec<TopicFilter>>,
@@ -50,39 +54,71 @@ pub(crate) fn matches(filter: &TopicFilter, name: &TopicName) -> bool {
 impl Registry {
     pub(crate) fn new() -> Self {
         Self {
-            names: HashMap::new(),
+            names: BTreeMap::new(),
             topics: HashMap::new(),
             last_alias: TopicAlias::POSITIONS.0,
             filters: HashMap::new(),
         }
     }
 
-    /// Creates a topic, or returns the existing one if its attributes agree.
+    /// Creates a topic, or returns the existing one if its attributes agree. A world
+    /// placement's position and radius change over time, so only its kind must agree.
     pub(crate) fn create(
         &mut self,
         name: &TopicName,
         reliability: Reliability,
-        world: bool,
+        placement: Placement,
     ) -> Created {
-        if let Some(&alias) = self.names.get(name) {
+        let (world, radius) = match placement {
+            Placement::None => (false, None),
+            Placement::World(_) => (true, None),
+            Placement::Radius(r) => (false, Some(r)),
+        };
+        if let Some(&alias) = self.names.get(name.as_str()) {
             let meta = &self.topics[&alias];
-            return if meta.reliability == reliability && meta.world == world {
+            let same_radius = meta.radius.map(f32::to_bits) == radius.map(f32::to_bits);
+            return if meta.reliability == reliability && meta.world == world && same_radius {
                 Created::Existing(alias)
             } else {
                 Created::Mismatch
             };
         }
         let alias = self.next_alias();
-        self.names.insert(name.clone(), alias);
+        self.names.insert(name.as_str().to_owned(), alias);
         self.topics.insert(
             alias,
             TopicMeta {
                 name: name.clone(),
                 reliability,
                 world,
+                radius,
             },
         );
         Created::New(alias)
+    }
+
+    /// The nearest placed topic strictly above `name` (`a/b/c` looks at `a/b`, then `a`).
+    pub(crate) fn placed_ancestor(&self, name: &str) -> Option<TopicAlias> {
+        let mut s = name;
+        while let Some((parent, _)) = s.rsplit_once('/') {
+            if let Some(&a) = self.names.get(parent)
+                && self.topics.get(&a).is_some_and(|m| m.world)
+            {
+                return Some(a);
+            }
+            s = parent;
+        }
+        None
+    }
+
+    /// Topics named under `name` (`name/...`, any depth).
+    pub(crate) fn descendants(&self, name: &str) -> Vec<TopicAlias> {
+        let prefix = format!("{name}/");
+        self.names
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, &a)| a)
+            .collect()
     }
 
     /// Next free alias, never 0 (reserved) and never one in use.
@@ -98,7 +134,7 @@ impl Registry {
 
     pub(crate) fn delete(&mut self, alias: TopicAlias) -> Option<TopicMeta> {
         let meta = self.topics.remove(&alias)?;
-        self.names.remove(&meta.name);
+        self.names.remove(meta.name.as_str());
         Some(meta)
     }
 
@@ -188,28 +224,76 @@ mod tests {
         assert!(!matches(&f("b/#"), &n("a/b")));
     }
 
+    fn world() -> Placement {
+        Placement::World(pubsub_proto::WorldPlacement {
+            position: pubsub_proto::Position {
+                world: 0,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            radius: 10.0,
+        })
+    }
+
+    #[test]
+    fn nearest_placed_ancestor_and_descendants() {
+        let mut r = Registry::new();
+        let mut make = |name: &str, p: Placement| match r.create(&n(name), Reliability::Reliable, p)
+        {
+            Created::New(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let root = make("P7", world());
+        let life = make("P7/Life", Placement::Radius(30.0));
+        let pos = make("P7/Transform/Position", Placement::None);
+        let gun = make("P7/Gun", world());
+        let ammo = make("P7/Gun/Ammo", Placement::None);
+        let other = make("P70/Life", Placement::None);
+        assert_eq!(r.placed_ancestor("P7/Life"), Some(root));
+        assert_eq!(r.placed_ancestor("P7/Transform/Position"), Some(root));
+        assert_eq!(r.placed_ancestor("P7/Gun/Ammo"), Some(gun));
+        assert_eq!(r.placed_ancestor("P7"), None);
+        assert_eq!(r.placed_ancestor("P70/Life"), None);
+        let mut d = r.descendants("P7");
+        d.sort_unstable_by_key(|a| a.0);
+        let mut want = vec![life, pos, gun, ammo];
+        want.sort_unstable_by_key(|a| a.0);
+        assert_eq!(d, want);
+        assert!(!r.descendants("P7").contains(&other));
+        // A child's own radius is part of its identity.
+        assert_eq!(
+            r.create(
+                &n("P7/Life"),
+                Reliability::Reliable,
+                Placement::Radius(31.0)
+            ),
+            Created::Mismatch
+        );
+    }
+
     #[test]
     fn create_is_idempotent_and_detects_mismatch() {
         let mut r = Registry::new();
-        let Created::New(a) = r.create(&n("x"), Reliability::Reliable, false) else {
+        let Created::New(a) = r.create(&n("x"), Reliability::Reliable, Placement::None) else {
             panic!("expected new topic");
         };
         assert_ne!(a, TopicAlias::POSITIONS);
         assert_eq!(
-            r.create(&n("x"), Reliability::Reliable, false),
+            r.create(&n("x"), Reliability::Reliable, Placement::None),
             Created::Existing(a)
         );
         assert_eq!(
-            r.create(&n("x"), Reliability::Unreliable, false),
+            r.create(&n("x"), Reliability::Unreliable, Placement::None),
             Created::Mismatch
         );
         assert_eq!(
-            r.create(&n("x"), Reliability::Reliable, true),
+            r.create(&n("x"), Reliability::Reliable, world()),
             Created::Mismatch
         );
         assert!(r.delete(a).is_some());
         assert!(
-            matches!(r.create(&n("x"), Reliability::Unreliable, false), Created::New(b) if b != a)
+            matches!(r.create(&n("x"), Reliability::Unreliable, Placement::None), Created::New(b) if b != a)
         );
     }
 
@@ -217,10 +301,10 @@ mod tests {
     fn alias_allocation_skips_zero_and_live_aliases() {
         let mut r = Registry::new();
         r.last_alias = u32::MAX - 1;
-        let Created::New(a) = r.create(&n("a"), Reliability::Reliable, false) else {
+        let Created::New(a) = r.create(&n("a"), Reliability::Reliable, Placement::None) else {
             panic!()
         };
-        let Created::New(b) = r.create(&n("b"), Reliability::Reliable, false) else {
+        let Created::New(b) = r.create(&n("b"), Reliability::Reliable, Placement::None) else {
             panic!()
         };
         assert_eq!((a.0, b.0), (u32::MAX, 1));
@@ -230,10 +314,10 @@ mod tests {
     fn filters_track_overlap() {
         let mut r = Registry::new();
         let c = ClientId(1);
-        let Created::New(ab) = r.create(&n("a/b"), Reliability::Reliable, false) else {
+        let Created::New(ab) = r.create(&n("a/b"), Reliability::Reliable, Placement::None) else {
             panic!()
         };
-        let Created::New(ac) = r.create(&n("a/c"), Reliability::Reliable, false) else {
+        let Created::New(ac) = r.create(&n("a/c"), Reliability::Reliable, Placement::None) else {
             panic!()
         };
         let mut got = r.add_filter(c, f("a/+"));
