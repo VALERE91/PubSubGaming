@@ -1697,6 +1697,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "transport-bench"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "hdrhistogram",
+ "pubsub-net",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
