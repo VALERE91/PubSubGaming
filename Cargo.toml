@@ -43,6 +43,13 @@ unreachable_pub = "warn"
 all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
+# GNS's Debug build defines _DEBUG, which runs invariant checks over every in-flight packet
+# on each send, under its global lock: a busy connection stalls every other one. Build it
+# optimized even in dev.
+[profile.dev.package.game-networking-sockets-sys]
+opt-level = 3
+debug = false
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

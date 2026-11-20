@@ -18,6 +18,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Notify;
 use tracing::{debug, info};
 
+#[cfg(feature = "gns")]
+pub mod gns;
+
 /// Binds a UDP socket with kernel buffers as close to `buffer_bytes` as the OS allows.
 /// Default buffers (under 1 MiB) overflow under load and the losses throttle QUIC congestion
 /// control. Some systems refuse sizes above their cap instead of clamping, so the size is

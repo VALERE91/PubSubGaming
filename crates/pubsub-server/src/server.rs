@@ -125,6 +125,8 @@ pub struct Server {
     /// kernel: on macOS, 16 threads cost 10x the CPU of 2 for the same traffic, and latency
     /// rose from ~7 ms to ~70 ms.
     io: Option<tokio::runtime::Runtime>,
+    #[cfg(feature = "gns")]
+    gns: Option<crate::gns::Listener>,
 }
 
 impl Drop for Server {
@@ -184,6 +186,22 @@ impl Server {
             positions: pos_tx,
             last_client: AtomicU32::new(0),
         });
+        #[cfg(feature = "gns")]
+        let gns = match state.config.gns.as_ref() {
+            None => None,
+            Some(g) => match crate::gns::Listener::start(state.clone(), g) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    // Dropping a runtime blocks, which panics inside async code.
+                    io.shutdown_background();
+                    return Err(e);
+                }
+            },
+        };
+        #[cfg(not(feature = "gns"))]
+        if state.config.gns.is_some() {
+            return Err(Error::Gns("built without the gns feature".into()));
+        }
         tokio::spawn(crate::relevancy::run(
             state.clone(),
             engine,
@@ -196,6 +214,8 @@ impl Server {
             state,
             certificate,
             io: Some(io),
+            #[cfg(feature = "gns")]
+            gns,
         })
     }
 
@@ -213,10 +233,21 @@ impl Server {
         &self.certificate
     }
 
+    /// The `GameNetworkingSockets` listen address, if configured.
+    #[cfg(feature = "gns")]
+    #[must_use]
+    pub fn gns_local_addr(&self) -> Option<SocketAddr> {
+        self.gns.as_ref().map(crate::gns::Listener::local_addr)
+    }
+
     /// Closes every connection and stops accepting (see [`quinn::Endpoint::close`]).
     pub fn close(&self, code: quinn::VarInt, reason: &[u8]) {
         for endpoint in self.endpoints.iter() {
             endpoint.close(code, reason);
+        }
+        #[cfg(feature = "gns")]
+        if let Some(gns) = &self.gns {
+            gns.stop();
         }
     }
 

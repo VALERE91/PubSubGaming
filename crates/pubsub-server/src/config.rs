@@ -55,6 +55,20 @@ pub struct Config {
     pub metrics_interval_secs: u64,
     /// Relevancy settings.
     pub relevancy: RelevancyConfig,
+    /// Also accept clients over Valve `GameNetworkingSockets` (needs the `gns` cargo feature).
+    pub gns: Option<GnsConfig>,
+}
+
+/// A `GameNetworkingSockets` listener, served alongside QUIC by the same broker.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GnsConfig {
+    /// UDP address to listen on (a different port from QUIC's; GNS refuses port 0).
+    pub listen: SocketAddr,
+    /// Must be `true`: without Steam, GNS connections are encrypted but unauthenticated, so
+    /// anyone on the path can impersonate the broker. For benchmarks and trusted networks.
+    #[serde(default)]
+    pub insecure: bool,
 }
 
 /// TLS certificate source.
@@ -105,6 +119,7 @@ impl Default for Config {
             worker_threads: None,
             metrics_interval_secs: 10,
             relevancy: RelevancyConfig::default(),
+            gns: None,
         }
     }
 }

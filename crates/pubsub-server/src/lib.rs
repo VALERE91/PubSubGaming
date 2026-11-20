@@ -1,4 +1,5 @@
-//! Gaming PubSub broker over QUIC.
+//! Gaming PubSub broker over QUIC, and optionally Valve `GameNetworkingSockets` (feature
+//! `gns`).
 //!
 //! Data path: per-connection tasks parse with `pubsub-proto` and route each message to the
 //! topic shard owning it (`alias % shards`). Shards fan out ref-counted payloads to per-client
@@ -8,6 +9,8 @@
 
 mod config;
 mod connection;
+#[cfg(feature = "gns")]
+mod gns;
 mod metrics;
 mod peer;
 mod registry;
@@ -16,7 +19,7 @@ mod server;
 mod shard;
 mod tls;
 
-pub use config::{Config, RelevancyConfig, TlsConfig};
+pub use config::{Config, GnsConfig, RelevancyConfig, TlsConfig};
 pub use server::Server;
 
 /// Startup errors.
@@ -34,4 +37,7 @@ pub enum Error {
     /// Relevancy settings.
     #[error(transparent)]
     Relevancy(#[from] pubsub_relevancy::InvalidConfig),
+    /// `GameNetworkingSockets` listener.
+    #[error("gns: {0}")]
+    Gns(String),
 }

@@ -34,6 +34,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
+  # The optional GameNetworkingSockets transport: builds GNS from C++.
+  gns:
+    runs-on: ubuntu-latest
+    env:
+      FEATURES: pubsub-server/gns,pubsub-client/gns,pubsub-loadgen/gns
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler libprotobuf-dev libssl-dev pkg-config libclang-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked --features $FEATURES -- -D warnings
+      - run: cargo test --workspace --locked --features $FEATURES
+
   deny:
     runs-on: ubuntu-latest
     steps:

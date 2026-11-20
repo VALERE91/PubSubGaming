@@ -19,6 +19,31 @@ cargo run --release -p pubsub-server -- --dev --dev-cert-out cert.der
 cargo run --release -p pubsub-server -- --config broker.toml
 ```
 
+## GameNetworkingSockets transport (optional)
+
+The broker can also serve clients over Valve's
+[GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets) (GNS), next to
+QUIC and sharing the same topics, for transport benchmarks now and Steam support later. Build
+with the `gns` feature (needs cmake, protobuf and OpenSSL: `brew install cmake protobuf
+openssl`, or `apt install cmake protobuf-compiler libprotobuf-dev libssl-dev pkg-config
+libclang-dev`).
+
+```toml
+# broker.toml
+[gns]
+listen = "0.0.0.0:4434"   # GNS cannot use port 0
+insecure = true           # required: without Steam, GNS connections are unauthenticated
+```
+
+```sh
+cargo run --release -p pubsub-server --features gns -- --config broker.toml
+cargo run --release -p pubsub-loadgen --features gns -- --transport gns --server 127.0.0.1:4434
+```
+
+Clients pick it with `ClientConfig::transport = Transport::Gns`. Current limits: all traffic
+shares one GNS lane (GNS 1.6.0 drops connections that mix lanes and unreliable messages), so a
+loss stalls every reliable topic; receive polling adds up to 0.2 ms.
+
 ## Load testing
 
 `pubsub-loadgen` runs an MMO-like scenario (players random-walking in a world, world topics

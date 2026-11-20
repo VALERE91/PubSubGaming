@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `--transport gns` (C++ build: cmake, protobuf, OpenSSL).
+gns = ["pubsub-client/gns"]
+
 [dependencies]
 pubsub-client.workspace = true
 bytes.workspace = true

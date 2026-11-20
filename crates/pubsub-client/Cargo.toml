@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Connect over Valve GameNetworkingSockets too (C++ build: cmake, protobuf, OpenSSL).
+gns = ["pubsub-net/gns", "pubsub-server/gns"]
+
 [dependencies]
 pubsub-proto.workspace = true
 pubsub-net.workspace = true
@@ -22,4 +26,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 pubsub-server.workspace = true
+tracing-subscriber.workspace = true
 rustls.workspace = true
