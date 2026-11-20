@@ -59,6 +59,9 @@ cargo run --release -p pubsub-loadgen -- --cert cert.der --players 1000 --broker
 
 Linux hosts shard the broker over several UDP sockets: see [docs/bench-linux.md](docs/bench-linux.md).
 
+For CPU and memory, the broker's `resource_log` and loadgen's `--out` JSON report are
+described in [docs/bench-linux.md](docs/bench-linux.md#measuring-cpu-and-memory).
+
 Micro-benchmarks: `cargo bench -p pubsub-proto --bench codec`, `-p pubsub-net --bench outbox`,
 `-p pubsub-relevancy --bench grid`.
 
