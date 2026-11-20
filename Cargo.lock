@@ -947,7 +947,9 @@ dependencies = [
  "clap",
  "hdrhistogram",
  "pubsub-client",
+ "pubsub-resources",
  "pubsub-server",
+ "serde_json",
  "tokio",
 ]
 
@@ -987,6 +989,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pubsub-resources"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "pubsub-server"
 version = "0.1.0"
 dependencies = [
@@ -995,10 +1004,12 @@ dependencies = [
  "pubsub-net",
  "pubsub-proto",
  "pubsub-relevancy",
+ "pubsub-resources",
  "quinn",
  "rcgen",
  "rustls",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "toml",
@@ -1704,6 +1715,7 @@ dependencies = [
  "clap",
  "hdrhistogram",
  "pubsub-net",
+ "pubsub-resources",
  "quinn",
  "rcgen",
  "rustls",
