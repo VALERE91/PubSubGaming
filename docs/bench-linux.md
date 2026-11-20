@@ -72,3 +72,24 @@ Keep in mind when reading the numbers: GNS runs one internal service thread per 
 both the broker and the loadgen side), shares one lane for all traffic, and both GNS polling
 threads sleep up to 0.2 ms when idle. The loadgen's `server path` line has no GNS equivalent.
 
+## Measuring CPU and memory
+
+The broker can log its resources once a second, and loadgen writes a JSON report whose
+measured window cuts that log:
+
+```toml
+# broker.toml
+resource_log = "broker-resources.jsonl"   # cumulative CPU per thread, RSS, counters
+resource_log_ms = 1000
+```
+
+```sh
+target/release/pubsub-loadgen --cert cert.der --players 2000 --out run.json --label "lan"
+```
+
+`run.json` holds the latency percentiles, the loadgen's own CPU and memory over the window,
+and `window_unix_ms`. Broker CPU over the window is the difference of `user_s + system_s`
+between the first and last log lines inside it, divided by their time difference; the
+per-thread split (`threads`) and `rss_kib` come from the same lines. CPU and memory come from
+`/proc`, so run this on Linux.
+

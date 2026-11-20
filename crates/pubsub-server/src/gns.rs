@@ -1,9 +1,12 @@
 //! The `GameNetworkingSockets` listener, served next to QUIC with the same shards, registry and
 //! relevancy.
 //!
-//! GNS has no async API: one thread polls connection events and incoming messages and routes
-//! each message to its connection's task. The tasks parse in parallel on the runtime, as QUIC
-//! connections do, and send directly (GNS calls are thread-safe).
+//! GNS has no async API: one thread polls connection events and incoming messages (one poll
+//! group for every connection, messages handed over without copying) and routes each message
+//! to its connection's bounded inbox. The tasks parse in parallel on the runtime, as QUIC
+//! connections do, and send directly (GNS calls are thread-safe). A connection whose inbox is
+//! full leaves the poll group until its task catches up, so a fast publisher is pushed back
+//! (as QUIC flow control does) instead of growing broker memory.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -15,7 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use pubsub_net::gns::gns::sys::ESteamNetworkingConnectionState as St;
 use pubsub_net::gns::gns::{GnsConnection, GnsGlobal, GnsSocket, IsServer};
-use pubsub_net::gns::{Received, Receiver, SendError};
+use pubsub_net::gns::{Inbox, PollGroup, Received, Receiver, SendError};
 use pubsub_proto::{ErrorCode, FrameReader, ServerSession};
 use tokio::sync::mpsc;
 use tracing::{Instrument, debug, info_span, warn};
@@ -29,21 +32,15 @@ use crate::metrics::Metrics;
 use crate::peer::{Link, Peer};
 use crate::server::State;
 
-/// How long the polling thread sleeps when nothing arrived. GNS has no wakeup to wait on.
-/// shortcut: adds up to this much receive latency; switch to GNS's poll-group wait if the
-/// bindings expose one.
-const POLL_IDLE: Duration = Duration::from_micros(200);
 /// Messages taken per receive call.
 const RECV_BATCH: usize = 256;
+/// Messages queued per connection before it leaves the poll group.
+const INBOX: usize = 256;
 
 /// Per-connection inboxes.
-/// shortcut: unbounded, because the poll group yields every connection's messages at once
-/// and reliable ones cannot be dropped; a publisher outrunning its shard grows broker memory
-/// (QUIC flow control would push back). Bound it with per-connection receives before GNS
-/// leaves benchmark-only use.
-type Routes = Mutex<HashMap<GnsConnection, mpsc::UnboundedSender<Bytes>>>;
+type Routes = Mutex<HashMap<GnsConnection, Arc<Inbox<Bytes>>>>;
 
-fn lock(routes: &Routes) -> MutexGuard<'_, HashMap<GnsConnection, mpsc::UnboundedSender<Bytes>>> {
+fn lock(routes: &Routes) -> MutexGuard<'_, HashMap<GnsConnection, Arc<Inbox<Bytes>>>> {
     routes.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -69,9 +66,10 @@ impl GnsLink {
     /// Closes the connection once; its task sees its inbox end. `linger` delivers queued
     /// reliable messages first (e.g. a reject).
     pub(crate) fn close(&self, code: ErrorCode, reason: &str, linger: bool) {
-        if lock(&self.routes).remove(&self.conn).is_none() {
+        let Some(inbox) = lock(&self.routes).remove(&self.conn) else {
             return;
-        }
+        };
+        inbox.close();
         let reason = CString::new(reason).ok();
         let end = pubsub_net::gns::end_reason(code);
         let _ = self
@@ -108,6 +106,7 @@ impl Listener {
             ));
         }
         let global = pubsub_net::gns::init().map_err(Error::Gns)?;
+        pubsub_net::gns::set_poll_interval(Duration::from_micros(config.poll_us));
         let socket = GnsSocket::new(global)
             .listen(config.listen.ip(), config.listen.port())
             .map_err(|e| Error::Gns(format!("listening on {}: {e:?}", config.listen)))?;
@@ -117,9 +116,12 @@ impl Listener {
         warn!(%addr, "GNS listener: encrypted but UNAUTHENTICATED, for benchmarks only");
         let stop = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Handle::current();
+        let group = PollGroup::new(global)
+            .ok_or_else(|| Error::Gns("cannot create a GNS poll group".into()))?;
         let poller = Poller {
             state,
             socket: Arc::new(socket),
+            group,
             routes: Arc::default(),
             rt,
         };
@@ -142,6 +144,7 @@ impl Listener {
 struct Poller {
     state: Arc<State>,
     socket: Arc<GnsSocket<IsServer>>,
+    group: PollGroup,
     routes: Arc<Routes>,
     rt: tokio::runtime::Handle,
 }
@@ -151,12 +154,17 @@ impl Poller {
         while !stop.load(Ordering::Relaxed) {
             global.poll_callbacks();
             self.events();
-            if self.messages() == 0 {
-                std::thread::sleep(POLL_IDLE);
+            let n = self.messages();
+            for inbox in lock(&self.routes).values() {
+                inbox.resume(&self.group);
+            }
+            if n == 0 {
+                pubsub_net::gns::poll_idle();
             }
         }
-        let conns: Vec<_> = lock(&self.routes).drain().map(|(c, _)| c).collect();
-        for conn in conns {
+        let conns: Vec<_> = lock(&self.routes).drain().collect();
+        for (conn, inbox) in conns {
+            inbox.close();
             let end = pubsub_net::gns::end_reason(ErrorCode(0));
             let _ = self
                 .socket
@@ -180,8 +188,10 @@ impl Poller {
                     if let Err(e) = pubsub_net::gns::configure_lanes(&self.socket, conn) {
                         debug!("GNS lanes: {e}");
                     }
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    lock(&self.routes).insert(conn, tx);
+                    // Out of the listen socket's group into ours: its messages follow, in order.
+                    self.group.add(conn);
+                    let (inbox, rx) = Inbox::new(conn, INBOX);
+                    lock(&self.routes).insert(conn, Arc::new(inbox));
                     let link = GnsLink {
                         socket: self.socket.clone(),
                         conn,
@@ -194,7 +204,9 @@ impl Poller {
                 }
                 St::k_ESteamNetworkingConnectionState_ClosedByPeer
                 | St::k_ESteamNetworkingConnectionState_ProblemDetectedLocally => {
-                    lock(&self.routes).remove(&conn);
+                    if let Some(inbox) = lock(&self.routes).remove(&conn) {
+                        inbox.close();
+                    }
                     // Frees the handle; the peer already knows.
                     let _ = self.socket.close_connection(conn, 0, None, false);
                 }
@@ -204,22 +216,16 @@ impl Poller {
     }
 
     fn messages(&self) -> usize {
-        let Ok(msgs) = self.socket.receive_messages::<RECV_BATCH>() else {
-            return 0;
-        };
         let routes = lock(&self.routes);
-        let mut n = 0;
-        for m in msgs {
-            n += 1;
-            if let Some(tx) = routes.get(&m.connection()) {
-                let _ = tx.send(Bytes::copy_from_slice(m.payload()));
+        self.group.receive_owned::<RECV_BATCH>(|conn, msg| {
+            if let Some(inbox) = routes.get(&conn) {
+                inbox.push(msg, &self.group);
             }
-        }
-        n
+        })
     }
 }
 
-async fn handle(state: Arc<State>, link: GnsLink, mut rx: mpsc::UnboundedReceiver<Bytes>) {
+async fn handle(state: Arc<State>, link: GnsLink, mut rx: mpsc::Receiver<Bytes>) {
     let mut frames = FrameReader::new(state.limits.max_control_frame_len());
     let mut session = ServerSession::new();
     let mut recv = Receiver::new(state.limits.max_payload_len, false);
@@ -276,7 +282,7 @@ fn finish(link: &GnsLink, end: &End) {
 async fn serve(
     state: &State,
     peer: &Arc<Peer>,
-    rx: &mut mpsc::UnboundedReceiver<Bytes>,
+    rx: &mut mpsc::Receiver<Bytes>,
     recv: &mut Receiver,
     frames: &mut FrameReader,
     session: &mut ServerSession,

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use tracing::info;
+use serde::Serialize;
+use tracing::{info, warn};
 
 /// Counters shared by every task.
 #[derive(Debug, Default)]
@@ -67,5 +68,55 @@ pub(crate) async fn log(metrics: Arc<Metrics>, interval: Duration) {
             "metrics"
         );
         last = now;
+    }
+}
+
+/// One line of the resource log: cumulative process resources and broker counters.
+#[derive(Serialize)]
+struct LogLine {
+    #[serde(flatten)]
+    resources: pubsub_resources::Snapshot,
+    connected: u64,
+    msgs_in: u64,
+    bytes_in: u64,
+    msgs_out: u64,
+    positions: u64,
+    dropped: u64,
+    kicks: u64,
+}
+
+/// Appends a JSON line every `interval` to `path` until the process ends: cumulative CPU
+/// (process and per thread), resident memory and counters. Benchmarks cut their window out of
+/// it by timestamp, so the broker need not know the scenario.
+pub(crate) async fn resource_log(
+    metrics: Arc<Metrics>,
+    path: std::path::PathBuf,
+    interval: Duration,
+) {
+    use std::io::Write;
+    let mut file = match std::fs::File::create(&path) {
+        Ok(f) => std::io::LineWriter::new(f),
+        Err(e) => return warn!(path = %path.display(), "resource log: {e}"),
+    };
+    let mut tick = tokio::time::interval(interval);
+    loop {
+        tick.tick().await;
+        let m = &metrics;
+        let line = LogLine {
+            resources: pubsub_resources::Snapshot::now(),
+            connected: m.connected.load(Relaxed),
+            msgs_in: m.msgs_in.load(Relaxed),
+            bytes_in: m.bytes_in.load(Relaxed),
+            msgs_out: m.msgs_out.load(Relaxed),
+            positions: m.positions.load(Relaxed),
+            dropped: m.dropped.load(Relaxed),
+            kicks: m.kicks.load(Relaxed),
+        };
+        let written = serde_json::to_writer(&mut file, &line)
+            .map_err(std::io::Error::from)
+            .and_then(|()| file.write_all(b"\n"));
+        if let Err(e) = written {
+            return warn!(path = %path.display(), "resource log: {e}");
+        }
     }
 }

@@ -20,6 +20,9 @@ struct Args {
     /// `quic`, or `gns` (needs the `gns` cargo feature and a broker GNS listener).
     #[arg(long, default_value = "quic", value_parser = ["quic", "gns"])]
     transport: String,
+    /// GNS polling interval in microseconds (0 = busy polling).
+    #[arg(long, default_value_t = 200)]
+    gns_poll_us: u64,
     /// Broker certificate (DER), e.g. written by `pubsub-server --dev --dev-cert-out`. Required
     /// with QUIC.
     #[arg(long)]
@@ -66,6 +69,13 @@ struct Args {
     /// Concurrent handshakes while connecting.
     #[arg(long, default_value_t = 200)]
     connect_concurrency: usize,
+    /// Write a JSON report here (latency, counts, our resources, the window to cut the broker's
+    /// `resource_log` with).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Free text copied into the JSON report (e.g. the netem profile).
+    #[arg(long, default_value = "")]
+    label: String,
     /// Broker process id, to report its CPU usage next to ours.
     #[arg(long)]
     broker_pid: Option<u32>,
@@ -80,9 +90,40 @@ fn cpu(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn latency(h: &hdrhistogram::Histogram<u64>) -> serde_json::Value {
+    let q = |p| h.value_at_quantile(p);
+    serde_json::json!({
+        "count": h.len(), "mean_us": h.mean(), "stdev_us": h.stdev(),
+        "p50_us": q(0.5), "p90_us": q(0.9), "p95_us": q(0.95), "p99_us": q(0.99),
+        "p999_us": q(0.999), "max_us": h.max(),
+    })
+}
+
+fn json_report(a: &Args, r: &pubsub_loadgen::Report) -> String {
+    let v = serde_json::json!({
+        "scenario": {
+            "transport": a.transport, "players": a.players, "topics": a.topics,
+            "world_size": a.world_size, "radius": a.radius, "speed": a.speed,
+            "world_hz": a.world_hz, "position_hz": a.position_hz, "input_hz": a.input_hz,
+            "payload": a.payload, "warmup_s": a.warmup, "duration_s": a.duration,
+            "gns_poll_us": a.gns_poll_us, "label": a.label,
+        },
+        "window_unix_ms": [r.window_unix_ms.0, r.window_unix_ms.1],
+        "connect_ms": r.connect_time.as_secs_f64() * 1000.0,
+        "world_latency": latency(&r.world_latency),
+        "input_latency": latency(&r.input_latency),
+        "discovered": r.discovered, "lost": r.lost,
+        "publish_errors": r.publish_errors, "disconnects": r.disconnects,
+        "loadgen_resources": r.resources,
+    });
+    serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let a = Args::parse();
+    #[cfg(feature = "gns")]
+    pubsub_client::set_gns_poll_interval(Duration::from_micros(a.gns_poll_us));
     let transport = if a.transport == "gns" {
         Transport::Gns
     } else {
@@ -106,7 +147,7 @@ async fn main() -> ExitCode {
         server: a.server,
         transport,
         cert,
-        token: a.token.into_bytes().into(),
+        token: a.token.clone().into_bytes().into(),
         players: a.players,
         topics: a.topics,
         world_size: a.world_size,
@@ -136,6 +177,13 @@ async fn main() -> ExitCode {
     match run(scenario).await {
         Ok(report) => {
             println!("{}", report.summary());
+            if let Some(path) = &a.out {
+                let json = json_report(&a, &report);
+                if let Err(e) = std::fs::write(path, json + "\n") {
+                    eprintln!("writing {}: {e}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
             match sampler {
                 Some(s) => {
                     if let Ok((ours, broker)) = s.await {

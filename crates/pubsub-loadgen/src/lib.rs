@@ -83,6 +83,10 @@ pub struct Report {
     pub disconnects: u64,
     /// Transport stats of the dedicated server's publishing connection at the end.
     pub server_path: String,
+    /// The measured window in Unix milliseconds, to cut the broker's resource log.
+    pub window_unix_ms: (u64, u64),
+    /// This process's resource use over the measured window.
+    pub resources: pubsub_resources::Resources,
 }
 
 /// Errors that abort the scenario.
@@ -183,6 +187,9 @@ pub async fn run(s: Scenario) -> Result<Report, Error> {
 
     let measure_from = Instant::now() + s.warmup;
     let end = measure_from + s.duration;
+    let window_start = pubsub_resources::unix_ms() + millis(s.warmup);
+
+    let sampler = tokio::spawn(sample_window(measure_from, end));
 
     // Dedicated server: world publisher and position updates.
     let mut server_tasks = JoinSet::new();
@@ -252,6 +259,8 @@ pub async fn run(s: Scenario) -> Result<Report, Error> {
         publish_errors: 0,
         disconnects: 0,
         server_path: String::new(),
+        window_unix_ms: (window_start, window_start + millis(s.duration)),
+        resources: pubsub_resources::Resources::default(),
     };
     while let Some(r) = player_tasks.join_next().await {
         let p = r?;
@@ -266,7 +275,24 @@ pub async fn run(s: Scenario) -> Result<Report, Error> {
     }
     report.input_latency = input_task.await?;
     report.server_path = path_stats(&control);
+    report.resources = sampler.await?;
     Ok(report)
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Our own CPU and memory between `from` and `end`.
+async fn sample_window(from: Instant, end: Instant) -> pubsub_resources::Resources {
+    tokio::time::sleep_until(from.into()).await;
+    let mut sampler = pubsub_resources::Sampler::start(None);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    while Instant::now() < end {
+        tick.tick().await;
+        sampler.sample_rss();
+    }
+    sampler.finish()
 }
 
 async fn create_world_topics(control: &Client, s: &Scenario) -> Result<Vec<TopicAlias>, Error> {

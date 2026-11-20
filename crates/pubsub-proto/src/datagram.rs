@@ -15,15 +15,27 @@ use crate::{
 pub struct DatagramWriter {
     buf: BytesMut,
     max: usize,
+    /// Bytes written at the start of every datagram (counted in `max`).
+    prefix: &'static [u8],
 }
 
 impl DatagramWriter {
     /// Creates a writer for datagrams of at most `max` bytes (quinn's `max_datagram_size`).
     #[must_use]
     pub fn new(max: usize) -> Self {
+        Self::with_prefix(max, &[])
+    }
+
+    /// Like [`new`](Self::new), but every datagram starts with `prefix` (counted in `max`),
+    /// e.g. another transport's message kind.
+    #[must_use]
+    pub fn with_prefix(max: usize, prefix: &'static [u8]) -> Self {
+        let mut buf = BytesMut::with_capacity(max);
+        buf.put_slice(prefix);
         Self {
-            buf: BytesMut::with_capacity(max),
-            max,
+            buf,
+            max: max.max(prefix.len()),
+            prefix,
         }
     }
 
@@ -45,10 +57,10 @@ impl DatagramWriter {
         let overhead =
             varint::len(topic.0.into()) + varint::len(body as u64) + body - payload.len();
         let entry = overhead + payload.len();
-        if entry > self.max {
+        if entry + self.prefix.len() > self.max {
             return Err(EncodeError::PayloadTooLarge {
                 len: payload.len(),
-                max: self.max.saturating_sub(overhead),
+                max: self.max.saturating_sub(overhead + self.prefix.len()),
             });
         }
         if self.buf.len() + entry > self.max {
@@ -76,18 +88,30 @@ impl DatagramWriter {
 
     /// Takes the packed datagram, or `None` if nothing was pushed since the last take.
     pub fn take(&mut self) -> Option<Bytes> {
-        if self.buf.is_empty() {
+        if self.is_empty() {
             return None;
         }
         let out = self.buf.split().freeze();
         self.buf.reserve(self.max);
+        self.buf.put_slice(self.prefix);
         Some(out)
+    }
+
+    /// Like [`take`](Self::take), as an owned buffer handed over without copying (for APIs
+    /// that take a `Vec`). Allocates a fresh buffer for the next datagram.
+    pub fn take_vec(&mut self) -> Option<Vec<u8>> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut next = BytesMut::with_capacity(self.max);
+        next.put_slice(self.prefix);
+        Some(Vec::from(std::mem::replace(&mut self.buf, next)))
     }
 
     /// True if no message is pending.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.buf.len() == self.prefix.len()
     }
 }
 
@@ -136,6 +160,28 @@ impl Iterator for DatagramReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_starts_every_datagram_and_counts_in_max() {
+        let mut w = DatagramWriter::with_prefix(16, &[9]);
+        assert!(w.is_empty());
+        assert_eq!(w.take(), None);
+        assert!(w.push(TopicAlias(1), None, b"0123456789").unwrap());
+        assert!(!w.push(TopicAlias(1), None, b"xyz").unwrap());
+        let d = w.take_vec().unwrap();
+        assert_eq!((d[0], d.len()), (9, 13));
+        assert!(w.push(TopicAlias(2), None, b"ab").unwrap());
+        let d = w.take().unwrap();
+        assert_eq!(d[0], 9);
+        let msgs: Vec<_> = read_datagram(d.slice(1..), false)
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            (msgs[0].topic, &msgs[0].payload[..]),
+            (TopicAlias(2), &b"ab"[..])
+        );
+        assert!(w.push(TopicAlias(1), None, &[0; 14]).is_err());
+    }
     use proptest::prelude::*;
 
     #[test]

@@ -30,32 +30,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Polling interval and lane count, set once from the command line.
-static POLL_US: OnceLock<u64> = OnceLock::new();
+/// Lane count, set once from the command line.
 static LANES: AtomicU16 = AtomicU16::new(1);
 /// `SendRateMin` in bytes/s; 0 keeps GNS's default (256 KB/s).
 static SEND_RATE_MIN: OnceLock<i32> = OnceLock::new();
 
 /// Applies the GNS options; call before `serve` or `Connector::new`.
 pub(crate) fn configure(poll_us: u64, lanes: u16, send_rate_min: i32) {
-    let _ = POLL_US.set(poll_us);
+    pubsub_net::gns::set_poll_interval(Duration::from_micros(poll_us));
     LANES.store(lanes.clamp(1, 2), Ordering::Relaxed);
     let _ = SEND_RATE_MIN.set(send_rate_min);
 }
 
-fn poll_idle() {
-    match POLL_US.get().copied().unwrap_or(200) {
-        0 => std::hint::spin_loop(),
-        us => std::thread::sleep(Duration::from_micros(us)),
-    }
-}
-
 fn init() -> Result<&'static GnsGlobal, crate::Error> {
+    // Also sets NagleTime 0 (immediate transmission, as in the CoG study).
     let global = pubsub_net::gns::init()?;
-    global
-        .utils()
-        .set_global_config_value(Cfg::k_ESteamNetworkingConfig_NagleTime, GnsConfig::Int32(0))
-        .map_err(|e| format!("GNS NagleTime: {e:?}"))?;
     // GNS paces every connection at its estimated rate, starting from SendRateMin.
     if let Some(&rate) = SEND_RATE_MIN.get().filter(|&&r| r > 0) {
         global
@@ -162,7 +151,7 @@ pub(crate) fn serve(listen: SocketAddr, router: Arc<Router>) -> Result<SocketAdd
                     }
                 }
                 if !busy {
-                    poll_idle();
+                    pubsub_net::gns::poll_idle();
                 }
             }
         })?;
@@ -227,7 +216,7 @@ impl Connector {
                     }
                     drop(conns);
                     if busy == 0 {
-                        poll_idle();
+                        pubsub_net::gns::poll_idle();
                     }
                 }
             })?;

@@ -33,6 +33,7 @@ libclang-dev`).
 [gns]
 listen = "0.0.0.0:4434"   # GNS cannot use port 0
 insecure = true           # required: without Steam, GNS connections are unauthenticated
+poll_us = 200             # polling interval: GNS has no wakeup (0 = busy polling)
 ```
 
 ```sh
@@ -42,7 +43,8 @@ cargo run --release -p pubsub-loadgen --features gns -- --transport gns --server
 
 Clients pick it with `ClientConfig::transport = Transport::Gns`. Current limits: all traffic
 shares one GNS lane (GNS 1.6.0 drops connections that mix lanes and unreliable messages), so a
-loss stalls every reliable topic; receive polling adds up to 0.2 ms.
+loss stalls every reliable topic; receive polling adds up to `poll_us` (clients:
+`pubsub_client::set_gns_poll_interval`, loadgen `--gns-poll-us`).
 
 ## Load testing
 
@@ -56,6 +58,9 @@ cargo run --release -p pubsub-loadgen -- --cert cert.der --players 1000 --broker
 ```
 
 Linux hosts shard the broker over several UDP sockets: see [docs/bench-linux.md](docs/bench-linux.md).
+
+For CPU and memory, the broker's `resource_log` and loadgen's `--out` JSON report are
+described in [docs/bench-linux.md](docs/bench-linux.md#measuring-cpu-and-memory).
 
 Micro-benchmarks: `cargo bench -p pubsub-proto --bench codec`, `-p pubsub-net --bench outbox`,
 `-p pubsub-relevancy --bench grid`.

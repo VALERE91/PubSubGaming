@@ -3,28 +3,23 @@
 //! clients share one thread and one receive call) and forwards what arrives to each client's
 //! task, which parses, delivers and sends.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use pubsub_net::gns::gns::sys::ESteamNetworkingConnectionState as St;
 use pubsub_net::gns::gns::{GnsConnection, GnsGlobal, GnsSocket, IsClient};
-use pubsub_net::gns::{PollGroup, Received, Receiver};
+use pubsub_net::gns::{Inbox, PollGroup, Received, Receiver};
 use pubsub_proto::{ClientSession, ErrorCode, Event, FrameReader, ServerMessage};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 
 use crate::client::{
     Client, ClientEvent, Link, Shared, Stop, deliver_datagram, disconnected, handle_control, lock,
 };
 use crate::{ClientConfig, Error};
 
-/// How long the polling thread sleeps when nothing arrived.
-/// shortcut: adds up to this much receive latency; GNS has no wakeup to wait on.
-const POLL_IDLE: Duration = Duration::from_micros(200);
 /// Messages taken from the poll group per call.
 const RECV_BATCH: usize = 256;
 /// Messages waiting for a client's task. When full, the connection leaves the poll group:
@@ -43,14 +38,9 @@ type Close = (Option<ErrorCode>, String);
 
 struct Conn {
     socket: GnsSocket<IsClient>,
-    /// `None` once closed: the task sees its inbox end, the polling thread drops the
-    /// connection.
-    inbox: Mutex<Option<mpsc::Sender<Inbound>>>,
-    /// Messages already received while the inbox was full (at most one receive batch).
-    spill: Mutex<VecDeque<Inbound>>,
-    /// Out of the poll group because the inbox is full.
-    paused: AtomicBool,
-    /// Why the broker closed it, set before `inbox` is cleared.
+    /// Bounded; closed when the connection ends: the task sees it end after what is queued.
+    inbox: Inbox<Inbound>,
+    /// Why the broker closed it, set before `inbox` is closed.
     closed: Mutex<Option<Close>>,
 }
 
@@ -60,47 +50,6 @@ impl Conn {
         lock(&self.closed)
             .take()
             .unwrap_or_else(|| (None, "connection closed".into()))
-    }
-
-    /// Queues for the task; past a full inbox, spills and leaves the poll group.
-    fn push(&self, msg: Inbound, group: &PollGroup) {
-        let inbox = lock(&self.inbox);
-        let Some(tx) = inbox.as_ref() else {
-            return;
-        };
-        let mut spill = lock(&self.spill);
-        let msg = if spill.is_empty() {
-            match tx.try_send(msg) {
-                Ok(()) | Err(TrySendError::Closed(_)) => return,
-                Err(TrySendError::Full(m)) => m,
-            }
-        } else {
-            msg
-        };
-        spill.push_back(msg);
-        if !self.paused.swap(true, Ordering::Relaxed) {
-            group.remove(self.socket.connection());
-        }
-    }
-
-    /// Moves spilled messages to the inbox and rejoins the group once there is room.
-    fn resume(&self, tx: &mpsc::Sender<Inbound>, group: &PollGroup) {
-        if !self.paused.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut spill = lock(&self.spill);
-        while let Some(m) = spill.pop_front() {
-            if let Err(e) = tx.try_send(m) {
-                if let TrySendError::Full(m) = e {
-                    spill.push_front(m);
-                }
-                return;
-            }
-        }
-        if tx.capacity() >= INBOX / 2 {
-            self.paused.store(false, Ordering::Relaxed);
-            group.add(self.socket.connection());
-        }
     }
 }
 
@@ -120,7 +69,7 @@ impl GnsLink {
     /// Closes once, delivering queued reliable messages first; the client's task sees its
     /// inbox end.
     pub(crate) fn close(&self, code: ErrorCode, reason: &str) {
-        if lock(&self.0.inbox).take().is_none() {
+        if !self.0.inbox.close() {
             return;
         }
         let reason = CString::new(reason).ok();
@@ -162,22 +111,21 @@ fn poll(global: &GnsGlobal, d: &Driver) {
         global.poll_callbacks();
         let mut conns = lock(&d.conns);
         // Messages first: those that arrived before a close (e.g. a reject) are delivered.
-        let busy = d.group.receive::<RECV_BATCH>(|conn, payload| {
+        let busy = d.group.receive_owned::<RECV_BATCH>(|conn, msg| {
             if let Some(c) = conns.get(&conn) {
-                c.push(Inbound::Message(Bytes::copy_from_slice(payload)), &d.group);
+                c.inbox.push(Inbound::Message(msg), &d.group);
             }
         });
         conns.retain(|_, c| {
-            let tx = lock(&c.inbox).clone();
-            let Some(tx) = tx else {
+            if c.inbox.is_closed() {
                 return false;
-            };
-            c.resume(&tx, &d.group);
+            }
+            c.inbox.resume(&d.group);
             for event in c.socket.receive_events() {
                 let info = event.info();
                 match info.state() {
                     St::k_ESteamNetworkingConnectionState_Connected => {
-                        c.push(Inbound::Connected, &d.group);
+                        c.inbox.push(Inbound::Connected, &d.group);
                     }
                     St::k_ESteamNetworkingConnectionState_ClosedByPeer
                     | St::k_ESteamNetworkingConnectionState_ProblemDetectedLocally => {
@@ -186,7 +134,7 @@ fn poll(global: &GnsGlobal, d: &Driver) {
                             info.end_debug().to_owned(),
                         ));
                         // The task drains what is queued, then sees the inbox end.
-                        *lock(&c.inbox) = None;
+                        c.inbox.close();
                         return false;
                     }
                     _ => {}
@@ -196,7 +144,7 @@ fn poll(global: &GnsGlobal, d: &Driver) {
         });
         drop(conns);
         if busy == 0 {
-            std::thread::sleep(POLL_IDLE);
+            pubsub_net::gns::poll_idle();
         }
     }
 }
@@ -215,13 +163,11 @@ pub(crate) async fn connect(config: ClientConfig) -> Result<Client, Error> {
         .connect(config.server.ip(), config.server.port())
         .map_err(|e| Error::Gns(format!("connecting to {}: {e:?}", config.server)))?;
     let driver = driver(global)?;
-    let (tx, mut rx) = mpsc::channel(INBOX);
     let id = socket.connection();
+    let (inbox, mut rx) = Inbox::new(id, INBOX);
     let conn = Arc::new(Conn {
         socket,
-        inbox: Mutex::new(Some(tx)),
-        spill: Mutex::default(),
-        paused: AtomicBool::new(false),
+        inbox,
         closed: Mutex::new(None),
     });
     lock(&driver.conns).insert(id, conn.clone());

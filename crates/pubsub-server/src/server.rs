@@ -175,6 +175,10 @@ impl Server {
             let every = std::time::Duration::from_secs(config.metrics_interval_secs);
             tokio::spawn(crate::metrics::log(metrics.clone(), every));
         }
+        if let Some(path) = config.resource_log.clone() {
+            let every = std::time::Duration::from_millis(config.resource_log_ms.max(10));
+            tokio::spawn(crate::metrics::resource_log(metrics.clone(), path, every));
+        }
         let state = Arc::new(State {
             limits: config.limits(),
             shards: Shards::spawn(config.shard_count(), SHARD_INBOX, &metrics),

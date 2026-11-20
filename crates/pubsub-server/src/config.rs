@@ -55,6 +55,11 @@ pub struct Config {
     pub metrics_interval_secs: u64,
     /// Relevancy settings.
     pub relevancy: RelevancyConfig,
+    /// File receiving a JSON line of resource use (CPU per thread, memory) and counters every
+    /// `resource_log_ms`, for benchmarks.
+    pub resource_log: Option<PathBuf>,
+    /// Milliseconds between resource log lines.
+    pub resource_log_ms: u64,
     /// Also accept clients over Valve `GameNetworkingSockets` (needs the `gns` cargo feature).
     pub gns: Option<GnsConfig>,
 }
@@ -69,6 +74,14 @@ pub struct GnsConfig {
     /// anyone on the path can impersonate the broker. For benchmarks and trusted networks.
     #[serde(default)]
     pub insecure: bool,
+    /// Microseconds the polling thread sleeps after an empty pass (GNS has no wakeup to wait
+    /// on): shorter cuts latency, costs idle CPU; 0 polls without sleeping.
+    #[serde(default = "default_poll_us")]
+    pub poll_us: u64,
+}
+
+fn default_poll_us() -> u64 {
+    200
 }
 
 /// TLS certificate source.
@@ -119,6 +132,8 @@ impl Default for Config {
             worker_threads: None,
             metrics_interval_secs: 10,
             relevancy: RelevancyConfig::default(),
+            resource_log: None,
+            resource_log_ms: 1000,
             gns: None,
         }
     }
