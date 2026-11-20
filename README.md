@@ -5,6 +5,10 @@ A PubSub broker for games, built on QUIC ([quinn](https://github.com/quinn-rs/qu
 - Each topic is either reliable (QUIC uni stream) or unreliable (QUIC datagram).
 - Clients register as **players** or **dedicated servers**.
 - A built-in relevancy service subscribes players to world-based topics by squared distance.
+- Hierarchies: place an entity's root topic (`Player7`) and every topic under it
+  (`Player7/Life`, `Player7/Transform/Position`) follows its position, including topics created
+  later. A child may declare its own radius (`Placement::Radius(30.0)`) for level of detail by
+  distance: far players get the transform, near ones the details too.
 
 ## License
 

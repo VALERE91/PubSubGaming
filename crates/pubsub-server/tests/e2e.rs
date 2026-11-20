@@ -175,12 +175,12 @@ impl Client {
         &mut self,
         name: &str,
         reliability: Reliability,
-        world: Option<WorldPlacement>,
+        placement: impl Into<pubsub_proto::Placement>,
     ) -> TopicAlias {
         let req = Request::CreateTopic {
             name: TopicName::new(name).unwrap(),
             reliability,
-            world,
+            placement: placement.into(),
         };
         match self.call(req).await {
             Event::TopicCreated { topic, .. } => topic,
@@ -349,7 +349,7 @@ async fn create_is_idempotent_and_checks_attributes() {
     let req = Request::CreateTopic {
         name: TopicName::new("t").unwrap(),
         reliability: Reliability::Unreliable,
-        world: None,
+        placement: pubsub_proto::Placement::None,
     };
     assert!(matches!(
         s.call(req).await,

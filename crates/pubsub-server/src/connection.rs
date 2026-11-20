@@ -10,16 +10,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pubsub_proto::{
-    ClientId, ClientMessage, DecodeError, ErrorCode, FrameReader, Input, Message, PositionUpdate,
-    Reliability, Request, RequestId, Role, ServerMessage, ServerSession, TopicAlias,
-    TopicStreamReader, read_datagram,
+    ClientId, ClientMessage, DecodeError, ErrorCode, FrameReader, Input, Message, Placement,
+    PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage, ServerSession,
+    TopicAlias, TopicStreamReader, read_datagram,
 };
 use tokio::io::AsyncReadExt;
 use tracing::{Instrument, debug, info};
 
 use crate::metrics::Metrics;
 use crate::peer::{Link, Peer};
-use crate::registry::Created;
+use crate::registry::{Created, Registry};
 use crate::relevancy::{PosCmd, RelCmd};
 use crate::server::State;
 use crate::shard::ShardCmd;
@@ -331,10 +331,10 @@ async fn request_reply(
         Request::CreateTopic {
             name,
             reliability,
-            world,
+            placement,
         } => {
             let mut reg = state.registry.lock().await;
-            let topic = match reg.create(&name, reliability, world.is_some()) {
+            let topic = match reg.create(&name, reliability, placement) {
                 Created::Existing(topic) => topic,
                 Created::Mismatch => {
                     return error(id, ErrorCode::TOPIC_MISMATCH, "existing topic differs");
@@ -346,8 +346,12 @@ async fn request_reply(
                         reliability,
                     };
                     state.shards.send(topic, cmd).await;
-                    if let Some(p) = world {
+                    if let Placement::World(p) = placement {
                         let _ = state.relevancy.send(RelCmd::WorldTopic(topic, p));
+                        // It may now be the nearest placed ancestor of existing topics.
+                        attach(state, &reg, &inheriting(&reg, topic));
+                    } else {
+                        attach(state, &reg, &[topic]);
                     }
                     for c in reg.filter_subscribers(&name) {
                         if let Some(peer) = state.peer(c) {
@@ -364,11 +368,15 @@ async fn request_reply(
         }
         Request::DeleteTopic { topic } => {
             let mut reg = state.registry.lock().await;
-            if reg.delete(topic).is_none() {
+            // Descendants that inherited from it move to the next placed ancestor up, if any.
+            if reg.get(topic).is_none() {
                 return error(id, ErrorCode::UNKNOWN_TOPIC, "unknown topic");
             }
+            let orphans = inheriting(&reg, topic);
+            reg.delete(topic);
             state.shards.send(topic, ShardCmd::Delete { topic }).await;
             let _ = state.relevancy.send(RelCmd::RemoveTopic(topic));
+            attach(state, &reg, &orphans);
             ok
         }
         Request::SubscribeClient { client, topic }
@@ -417,6 +425,39 @@ async fn request_reply(
             }
             ok
         }
+    }
+}
+
+/// The topics whose nearest placed ancestor is `root` (none unless `root` is placed).
+fn inheriting(reg: &Registry, root: TopicAlias) -> Vec<TopicAlias> {
+    let Some(meta) = reg.get(root).filter(|m| m.world) else {
+        return Vec::new();
+    };
+    reg.descendants(meta.name.as_str())
+        .into_iter()
+        .filter(|&d| {
+            reg.get(d)
+                .is_some_and(|m| reg.placed_ancestor(m.name.as_str()) == Some(root))
+        })
+        .collect()
+}
+
+/// Attaches each (unplaced) topic to its nearest placed ancestor, or detaches it if none.
+fn attach(state: &State, reg: &Registry, topics: &[TopicAlias]) {
+    for &topic in topics {
+        let Some(meta) = reg.get(topic) else { continue };
+        if meta.world {
+            continue;
+        }
+        let cmd = match reg.placed_ancestor(meta.name.as_str()) {
+            Some(root) => RelCmd::Attach {
+                topic,
+                root,
+                radius: meta.radius,
+            },
+            None => RelCmd::Detach(topic),
+        };
+        let _ = state.relevancy.send(cmd);
     }
 }
 

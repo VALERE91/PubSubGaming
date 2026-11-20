@@ -304,6 +304,72 @@ impl WorldPlacement {
     }
 }
 
+/// How relevancy treats a topic.
+///
+/// A placed topic ([`Placement::World`]) roots its subtree: every topic named under it
+/// (`Player7/Life`, `Player7/Transform/Position`) inherits its position, and players in range
+/// are subscribed to the root and its descendants. The nearest placed ancestor wins.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Placement {
+    /// No placement of its own: inherits its nearest placed ancestor's, if any, with the
+    /// ancestor's radius; otherwise not managed by relevancy.
+    None,
+    /// Placed in the world: roots its subtree.
+    World(WorldPlacement),
+    /// Inherits its nearest placed ancestor's position with its own relevancy radius (level of
+    /// detail by distance, e.g. a 30 m `Life` under a 100 m entity). Fixed at creation.
+    Radius(f32),
+}
+
+impl From<Option<WorldPlacement>> for Placement {
+    fn from(p: Option<WorldPlacement>) -> Self {
+        p.map_or(Self::None, Self::World)
+    }
+}
+
+impl From<WorldPlacement> for Placement {
+    fn from(p: WorldPlacement) -> Self {
+        Self::World(p)
+    }
+}
+
+impl Placement {
+    pub(crate) fn encode(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::None => buf.put_u8(0),
+            Self::World(w) => {
+                buf.put_u8(1);
+                w.encode(buf);
+            }
+            Self::Radius(r) => {
+                buf.put_u8(2);
+                buf.put_f32_le(*r);
+            }
+        }
+    }
+
+    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, DecodeError> {
+        match get_u8(buf)? {
+            0 => Ok(Self::None),
+            1 => Ok(Self::World(WorldPlacement::decode(buf)?)),
+            2 => {
+                if buf.remaining() < 4 {
+                    return Err(DecodeError::UnexpectedEnd);
+                }
+                let r = buf.get_f32_le();
+                if !(r.is_finite() && r > 0.0) {
+                    return Err(DecodeError::InvalidFloat("radius"));
+                }
+                Ok(Self::Radius(r))
+            }
+            v => Err(DecodeError::InvalidValue {
+                what: "placement",
+                value: v.into(),
+            }),
+        }
+    }
+}
+
 pub(crate) fn get_u8(buf: &mut impl Buf) -> Result<u8, DecodeError> {
     if buf.has_remaining() {
         Ok(buf.get_u8())
