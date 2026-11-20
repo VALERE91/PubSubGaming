@@ -301,6 +301,106 @@ fn topics(out: &mut Out, conn: GnsConnection, reliable: Vec<Data>) {
     }
 }
 
+/// A GNS poll group for client connections: one receive call covers all of them, instead of
+/// one per connection (which contends on GNS's locks and stalls a process holding hundreds of
+/// connections). gns-rs only offers poll groups to listen sockets, hence the raw calls.
+#[derive(Debug)]
+pub struct PollGroup(gns::sys::HSteamNetPollGroup);
+
+// Raw GNS calls. Handles are plain integers that GNS validates; a stale one makes the call fail,
+// it is never dereferenced by us.
+#[allow(unsafe_code)]
+impl PollGroup {
+    /// Creates a poll group. `_global` proves GNS is running.
+    #[must_use]
+    pub fn new(_global: &'static GnsGlobal) -> Option<Self> {
+        // SAFETY: GNS is initialized (GnsGlobal exists); the call takes no pointers.
+        let group =
+            unsafe { gns::sys::SteamAPI_ISteamNetworkingSockets_CreatePollGroup(sockets()) };
+        (group != gns::sys::k_HSteamNetPollGroup_Invalid).then_some(Self(group))
+    }
+
+    /// Moves a connection into the group (its pending messages follow, in order). False if the
+    /// connection is gone.
+    #[allow(clippy::must_use_candidate)] // callers may ignore a gone connection
+    pub fn add(&self, conn: GnsConnection) -> bool {
+        set_group(conn, self.0)
+    }
+
+    /// Takes a connection out of the group: GNS keeps its messages until it is added back.
+    #[allow(clippy::must_use_candidate)]
+    pub fn remove(&self, conn: GnsConnection) -> bool {
+        set_group(conn, gns::sys::k_HSteamNetPollGroup_Invalid)
+    }
+
+    /// Hands up to `N` received messages to `f`, then releases them. Returns how many.
+    pub fn receive<const N: usize>(&self, mut f: impl FnMut(GnsConnection, &[u8])) -> usize {
+        let mut msgs = [std::ptr::null_mut::<gns::sys::SteamNetworkingMessage_t>(); N];
+        let max = i32::try_from(N).unwrap_or(i32::MAX);
+        // SAFETY: `msgs` has room for `max` pointers; GNS fills the first `n`.
+        let n = unsafe {
+            gns::sys::SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnPollGroup(
+                sockets(),
+                self.0,
+                msgs.as_mut_ptr(),
+                max,
+            )
+        };
+        let n = usize::try_from(n).unwrap_or(0).min(N);
+        for &m in &msgs[..n] {
+            // SAFETY: GNS returned `n` valid messages that we own until released below; the
+            // payload is `m_cbSize` bytes at `m_pData` (null only when empty).
+            unsafe {
+                let msg = &*m;
+                let len = usize::try_from(msg.m_cbSize).unwrap_or(0);
+                let payload = if len == 0 || msg.m_pData.is_null() {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(msg.m_pData.cast::<u8>(), len)
+                };
+                f(GnsConnection::from_raw(msg.m_conn), payload);
+                gns::sys::SteamAPI_SteamNetworkingMessage_t_Release(m);
+            }
+        }
+        n
+    }
+}
+
+#[allow(unsafe_code)]
+impl Drop for PollGroup {
+    fn drop(&mut self) {
+        // SAFETY: plain handle, validated by GNS.
+        unsafe {
+            gns::sys::SteamAPI_ISteamNetworkingSockets_DestroyPollGroup(sockets(), self.0);
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn set_group(conn: GnsConnection, group: gns::sys::HSteamNetPollGroup) -> bool {
+    // SAFETY: plain handles, validated by GNS.
+    unsafe {
+        gns::sys::SteamAPI_ISteamNetworkingSockets_SetConnectionPollGroup(
+            sockets(),
+            raw(conn),
+            group,
+        )
+    }
+}
+
+#[allow(unsafe_code)]
+fn sockets() -> *mut gns::sys::ISteamNetworkingSockets {
+    // SAFETY: returns the global interface pointer; callers hold a GnsGlobal, so GNS is up.
+    unsafe { gns::sys::SteamAPI_SteamNetworkingSockets_v009() }
+}
+
+#[allow(unsafe_code)]
+fn raw(conn: GnsConnection) -> gns::sys::HSteamNetConnection {
+    // SAFETY: GnsConnection is #[repr(transparent)] over HSteamNetConnection; gns-rs has a
+    // from_raw constructor but no getter.
+    unsafe { std::mem::transmute::<GnsConnection, gns::sys::HSteamNetConnection>(conn) }
+}
+
 /// One decoded GNS message.
 #[derive(Debug)]
 pub enum Received {

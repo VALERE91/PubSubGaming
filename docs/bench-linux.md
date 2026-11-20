@@ -56,3 +56,19 @@ Run the same scenario (for example `--players 5000`, then 10000) with:
 
 Post the loadgen report (world and input latency percentiles, broker CPU, publish errors,
 disconnects) for each row in the PR.
+
+## QUIC vs GameNetworkingSockets
+
+Build both binaries with `--features gns` (see the README for the system packages), add a
+`[gns]` section to `broker.toml` (`listen = "0.0.0.0:4434"`, `insecure = true`), and run the
+same scenario over each transport:
+
+```sh
+target/release/pubsub-loadgen --cert cert.der --players 2000 --broker-pid $BROKER
+target/release/pubsub-loadgen --transport gns --server 127.0.0.1:4434 --players 2000 --broker-pid $BROKER
+```
+
+Keep in mind when reading the numbers: GNS runs one internal service thread per process (on
+both the broker and the loadgen side), shares one lane for all traffic, and both GNS polling
+threads sleep up to 0.2 ms when idle. The loadgen's `server path` line has no GNS equivalent.
+
