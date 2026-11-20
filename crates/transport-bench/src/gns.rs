@@ -33,11 +33,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Polling interval and lane count, set once from the command line.
 static POLL_US: OnceLock<u64> = OnceLock::new();
 static LANES: AtomicU16 = AtomicU16::new(1);
+/// `SendRateMin` in bytes/s; 0 keeps GNS's default (256 KB/s).
+static SEND_RATE_MIN: OnceLock<i32> = OnceLock::new();
 
 /// Applies the GNS options; call before `serve` or `Connector::new`.
-pub(crate) fn configure(poll_us: u64, lanes: u16) {
+pub(crate) fn configure(poll_us: u64, lanes: u16, send_rate_min: i32) {
     let _ = POLL_US.set(poll_us);
     LANES.store(lanes.clamp(1, 2), Ordering::Relaxed);
+    let _ = SEND_RATE_MIN.set(send_rate_min);
 }
 
 fn poll_idle() {
@@ -53,6 +56,16 @@ fn init() -> Result<&'static GnsGlobal, crate::Error> {
         .utils()
         .set_global_config_value(Cfg::k_ESteamNetworkingConfig_NagleTime, GnsConfig::Int32(0))
         .map_err(|e| format!("GNS NagleTime: {e:?}"))?;
+    // GNS paces every connection at its estimated rate, starting from SendRateMin.
+    if let Some(&rate) = SEND_RATE_MIN.get().filter(|&&r| r > 0) {
+        global
+            .utils()
+            .set_global_config_value(
+                Cfg::k_ESteamNetworkingConfig_SendRateMin,
+                GnsConfig::Int32(rate),
+            )
+            .map_err(|e| format!("GNS SendRateMin: {e:?}"))?;
+    }
     Ok(global)
 }
 

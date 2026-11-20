@@ -312,6 +312,7 @@ pub(crate) struct RunInfo {
     pub(crate) threads: usize,
     pub(crate) gns_poll_us: Option<u64>,
     pub(crate) gns_lanes: Option<u16>,
+    pub(crate) gns_send_rate_min: Option<i32>,
     pub(crate) label: String,
 }
 

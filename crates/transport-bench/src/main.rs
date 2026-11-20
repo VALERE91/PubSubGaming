@@ -106,6 +106,10 @@ struct Common {
     /// GNS 1.6.0 bug).
     #[arg(long, default_value_t = 1)]
     gns_lanes: u16,
+    /// GNS: minimum send rate per connection in bytes/s, where its pacing starts (0 = GNS
+    /// default, 256 KB/s).
+    #[arg(long, default_value_t = 0)]
+    gns_send_rate_min: i32,
     /// Free text copied into the report (e.g. the netem profile).
     #[arg(long, default_value = "")]
     label: String,
@@ -181,6 +185,7 @@ impl Common {
             threads: self.threads(),
             gns_poll_us: (self.transport == Transport::Gns).then_some(self.gns_poll_us),
             gns_lanes: (self.transport == Transport::Gns).then_some(self.gns_lanes),
+            gns_send_rate_min: (self.transport == Transport::Gns).then_some(self.gns_send_rate_min),
             label: self.label.clone(),
         }
     }
@@ -206,7 +211,11 @@ fn main() -> ExitCode {
         Cmd::Client(a) => &a.common,
     };
     #[cfg(feature = "gns")]
-    gns::configure(common.gns_poll_us, common.gns_lanes);
+    gns::configure(
+        common.gns_poll_us,
+        common.gns_lanes,
+        common.gns_send_rate_min,
+    );
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(common.threads().max(1))
         .enable_all()
