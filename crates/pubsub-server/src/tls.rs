@@ -32,7 +32,7 @@ pub(crate) fn server_config(
 
     let crypto = QuicServerConfig::try_from(tls).map_err(|e| Error::Cert(e.to_string()))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = pubsub_net::game_transport_config();
     transport
         .max_idle_timeout(Some(
             Duration::from_millis(config.idle_timeout_ms)
@@ -41,8 +41,7 @@ pub(crate) fn server_config(
         ))
         .max_concurrent_uni_streams(config.max_uni_streams.into())
         // One bidirectional stream: the control stream.
-        .max_concurrent_bidi_streams(1u8.into())
-        .datagram_receive_buffer_size(Some(1 << 20));
+        .max_concurrent_bidi_streams(1u8.into());
     server.transport_config(Arc::new(transport));
     Ok((server, leaf))
 }

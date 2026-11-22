@@ -453,7 +453,7 @@ fn quic_config(config: &ClientConfig) -> Result<quinn::ClientConfig, Error> {
     tls.alpn_protocols = vec![pubsub_proto::ALPN.to_vec()];
     let crypto = QuicClientConfig::try_from(tls).map_err(|e| Error::Config(e.to_string()))?;
 
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = pubsub_net::game_transport_config();
     transport
         .keep_alive_interval(Some(config.keep_alive))
         .max_idle_timeout(Some(
@@ -463,8 +463,7 @@ fn quic_config(config: &ClientConfig) -> Result<quinn::ClientConfig, Error> {
                 .map_err(|_| Error::Config("idle_timeout out of range".into()))?,
         ))
         .max_concurrent_uni_streams(config.max_uni_streams.into())
-        .max_concurrent_bidi_streams(0u8.into())
-        .datagram_receive_buffer_size(Some(1 << 20));
+        .max_concurrent_bidi_streams(0u8.into());
     let mut client = quinn::ClientConfig::new(Arc::new(crypto));
     client.transport_config(Arc::new(transport));
     Ok(client)
@@ -654,9 +653,11 @@ async fn topic_stream(
                 }
             }
         }
-        reader.buffer_mut().reserve(READ_CHUNK);
-        match recv.read_buf(reader.buffer_mut()).await {
-            Ok(n) if n > 0 => {}
+        // One reader per subscribed reliable topic, often idle: take quinn's chunks as they
+        // come instead of reserving a read buffer per stream (16 KiB x ~100 topics per
+        // player added up to megabytes per connection).
+        match recv.read_chunk(usize::MAX, true).await {
+            Ok(Some(chunk)) => reader.push(&chunk.bytes),
             _ => return,
         }
     }
