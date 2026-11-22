@@ -69,14 +69,15 @@ fn readers(
         }
     });
     tokio::spawn(async move {
+        // quinn hands out received chunks: no read buffer reserved per connection (a 64 KiB
+        // reservation here was most of the benchmark's QUIC memory per connection).
         let mut buf = BytesMut::new();
         loop {
             while let Some(m) = wire::next_frame(&mut buf) {
                 on(m);
             }
-            buf.reserve(64 * 1024);
-            match tokio::io::AsyncReadExt::read_buf(&mut recv, &mut buf).await {
-                Ok(n) if n > 0 => {}
+            match recv.read_chunk(usize::MAX, true).await {
+                Ok(Some(chunk)) => buf.extend_from_slice(&chunk.bytes),
                 _ => return,
             }
         }
