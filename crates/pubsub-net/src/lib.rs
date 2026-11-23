@@ -5,7 +5,7 @@
 //! whole outbox in a single pass: control frames, packed datagrams, and one batched write per
 //! reliable topic stream (payloads are never copied).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -450,6 +450,7 @@ pub async fn send_loop<C: ControlFrame>(
 ) {
     let mut streams: HashMap<TopicAlias, quinn::SendStream> = HashMap::new();
     let mut buf = BytesMut::new();
+    let mut overflow = Spill::default();
     loop {
         tokio::select! {
             () = outbox.ready() => {}
@@ -464,7 +465,15 @@ pub async fn send_loop<C: ControlFrame>(
         let flushed = if shared_stream {
             flush_shared(&conn, batch, &mut control, &mut streams, &mut buf).await
         } else {
-            flush(&conn, batch, &mut control, &mut streams, &mut buf).await
+            flush(
+                &conn,
+                batch,
+                &mut control,
+                &mut streams,
+                &mut overflow,
+                &mut buf,
+            )
+            .await
         };
         if let Err(e) = flushed {
             debug!("send loop ended: {e}");
@@ -473,11 +482,76 @@ pub async fn send_loop<C: ControlFrame>(
     }
 }
 
+/// Topics that found no stream credit when they first needed a stream. Waiting for credit
+/// would stall the whole connection (datagrams and every other topic) until the peer finishes
+/// some stream; instead these topics share one stream, in the shared-stream format, and stay
+/// on it so each topic remains in order. They lose isolation from each other, nothing else.
+/// The first reliable topic opens that stream (while credit is surely there) and uses it
+/// alone until some topic spills, so the spill costs no extra stream.
+#[derive(Default)]
+struct Spill {
+    stream: Option<quinn::SendStream>,
+    started: bool,
+    topics: HashSet<TopicAlias>,
+}
+
+impl Spill {
+    async fn write(
+        &mut self,
+        conn: &quinn::Connection,
+        mut c: Vec<Bytes>,
+        buf: &mut BytesMut,
+    ) -> Result<(), quinn::WriteError> {
+        if self.stream.is_none() {
+            let Some(s) = try_open_uni(conn) else {
+                debug!(
+                    dropped = c.len() / 2,
+                    "no stream credit for the overflow stream"
+                );
+                return Ok(());
+            };
+            self.stream = Some(s.map_err(quinn::WriteError::ConnectionLost)?);
+            self.started = false;
+        }
+        if !self.started {
+            put_shared_stream_header(buf);
+            c.insert(0, buf.split().freeze());
+            self.started = true;
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(());
+        };
+        if let Err(e) = stream.write_all_chunks(&mut c).await {
+            if matches!(e, quinn::WriteError::ConnectionLost(_)) {
+                return Err(e);
+            }
+            // The peer stopped it: the next write opens another.
+            self.stream = None;
+        }
+        Ok(())
+    }
+}
+
+/// Opens a unidirectional stream if the peer's stream credit allows it now; `None` instead of
+/// waiting for more.
+fn try_open_uni(
+    conn: &quinn::Connection,
+) -> Option<Result<quinn::SendStream, quinn::ConnectionError>> {
+    use std::future::Future;
+    let mut open = std::pin::pin!(conn.open_uni());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match open.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(r) => Some(r),
+        std::task::Poll::Pending => None,
+    }
+}
+
 async fn flush<C: ControlFrame>(
     conn: &quinn::Connection,
     batch: Batch<C>,
     control: &mut quinn::SendStream,
     streams: &mut HashMap<TopicAlias, quinn::SendStream>,
+    overflow: &mut Spill,
     buf: &mut BytesMut,
 ) -> Result<(), quinn::WriteError> {
     if !batch.control.is_empty() {
@@ -497,7 +571,32 @@ async fn flush<C: ControlFrame>(
     // delays the others; spawn per-topic writers if that shows up under load.
     let mut order: Vec<TopicAlias> = Vec::new();
     let mut chunks: HashMap<TopicAlias, Vec<Bytes>> = HashMap::new();
+    let mut spill = Vec::new();
     for d in batch.reliable {
+        if !streams.contains_key(&d.topic) && !overflow.topics.contains(&d.topic) {
+            match try_open_uni(conn) {
+                Some(s) if overflow.stream.is_some() => {
+                    streams.insert(d.topic, s.map_err(quinn::WriteError::ConnectionLost)?);
+                    put_stream_header(buf, d.topic);
+                    chunks.insert(d.topic, vec![buf.split().freeze()]);
+                    order.push(d.topic);
+                }
+                Some(s) => {
+                    overflow.stream = Some(s.map_err(quinn::WriteError::ConnectionLost)?);
+                    overflow.started = false;
+                    overflow.topics.insert(d.topic);
+                }
+                None => {
+                    overflow.topics.insert(d.topic);
+                }
+            }
+        }
+        if overflow.topics.contains(&d.topic) {
+            put_shared_frame_header(buf, d.topic, d.publisher, d.payload.len());
+            spill.push(buf.split().freeze());
+            spill.push(d.payload);
+            continue;
+        }
         let c = chunks.entry(d.topic).or_insert_with(|| {
             order.push(d.topic);
             Vec::new()
@@ -506,17 +605,11 @@ async fn flush<C: ControlFrame>(
         c.push(buf.split().freeze());
         c.push(d.payload);
     }
+    if !spill.is_empty() {
+        overflow.write(conn, spill, buf).await?;
+    }
     for topic in order {
         let mut c = chunks.remove(&topic).unwrap_or_default();
-        if let std::collections::hash_map::Entry::Vacant(e) = streams.entry(topic) {
-            let s = conn
-                .open_uni()
-                .await
-                .map_err(quinn::WriteError::ConnectionLost)?;
-            put_stream_header(buf, topic);
-            c.insert(0, buf.split().freeze());
-            e.insert(s);
-        }
         let Some(stream) = streams.get_mut(&topic) else {
             continue;
         };
@@ -535,6 +628,7 @@ async fn flush<C: ControlFrame>(
         if let Some(mut s) = streams.remove(&topic) {
             let _ = s.finish();
         }
+        overflow.topics.remove(&topic);
     }
     Ok(())
 }
@@ -553,7 +647,7 @@ async fn flush_shared<C: ControlFrame>(
         reliable: Vec::new(),
         finish: Vec::new(),
     };
-    flush(conn, reliable, control, streams, buf).await?;
+    flush(conn, reliable, control, streams, &mut Spill::default(), buf).await?;
     if batch.reliable.is_empty() {
         return Ok(());
     }
