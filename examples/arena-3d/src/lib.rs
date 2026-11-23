@@ -160,10 +160,16 @@ pub fn yaw_of(dir: Vec2) -> f32 {
 /// Moves a player one tick: `mv` is (strafe right, forward) in [-1, 1], relative to `yaw`.
 #[must_use]
 pub fn step(map: &[Obstacle], pos: Vec2, mv: Vec2, yaw: f32) -> Vec2 {
+    step_dt(map, pos, mv, yaw, DT)
+}
+
+/// [`step`] for a tick of `dt` seconds (servers run at other rates in load tests).
+#[must_use]
+pub fn step_dt(map: &[Obstacle], pos: Vec2, mv: Vec2, yaw: f32, dt: f32) -> Vec2 {
     let f = forward(yaw);
     let right = Vec2::new(-f.y, f.x);
     let vel = (right * mv.x + f * mv.y).clamp_length_max(1.0) * SPEED;
-    let mut p = pos + vel * DT;
+    let mut p = pos + vel * dt;
     for o in map.iter().filter(|o| o.prop != Prop::Border) {
         let closest = p.clamp(o.at - o.half, o.at + o.half);
         let d = p - closest;
@@ -239,9 +245,15 @@ pub fn position(p: Vec2) -> Position {
 /// The root topic's placement.
 #[must_use]
 pub fn placement(p: Vec2) -> WorldPlacement {
+    placement_r(p, RADIUS)
+}
+
+/// The root topic's placement with another relevancy radius (load tests: `--view`).
+#[must_use]
+pub fn placement_r(p: Vec2, radius: f32) -> WorldPlacement {
     WorldPlacement {
         position: position(p),
-        radius: RADIUS,
+        radius,
     }
 }
 
@@ -539,12 +551,13 @@ impl Kill {
     }
 }
 
-/// The player object type (objects mode). Field order: Spawn, T, Life, Shot.
+/// The player object type (objects mode) for a relevancy `radius` ([`RADIUS`] normally; Life
+/// keeps the same proportion). Field order: Spawn, T, Life, Shot.
 ///
 /// # Panics
 /// Never: the type is valid.
 #[must_use]
-pub fn player_type() -> ObjectType {
+pub fn player_type(radius: f32) -> ObjectType {
     let field = |name: &str, reliability, level| ObjectField {
         name: name.into(),
         reliability,
@@ -552,7 +565,7 @@ pub fn player_type() -> ObjectType {
     };
     ObjectType::new(
         TopicName::new("ArenaPlayer").expect("valid name"),
-        vec![RADIUS, LIFE_RADIUS],
+        vec![radius, radius * LIFE_RADIUS / RADIUS],
         vec![
             field("Spawn", Reliability::Reliable, 0),
             field("T", Reliability::Unreliable, 0),
