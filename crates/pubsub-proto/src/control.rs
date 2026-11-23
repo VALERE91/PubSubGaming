@@ -12,8 +12,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::types::{get_str, put_str};
 use crate::{
-    ClientId, DecodeError, Limits, Placement, Reliability, Role, TopicAlias, TopicFilter,
-    TopicName, varint,
+    ClientId, DecodeError, Limits, ObjectType, ObjectTypeId, Placement, Position, Reliability,
+    Role, TopicAlias, TopicFilter, TopicName, varint,
 };
 
 /// Client-chosen request identifier, echoed in the response. Never zero: `0` on the wire
@@ -42,6 +42,8 @@ impl ErrorCode {
     pub const TOPIC_MISMATCH: Self = Self(7);
     /// The client could not keep up with its reliable traffic and is disconnected. Fatal.
     pub const SLOW_CONSUMER: Self = Self(8);
+    /// No object type with this id.
+    pub const UNKNOWN_OBJECT_TYPE: Self = Self(9);
 
     /// True if the broker closes the connection after sending this error.
     #[must_use]
@@ -59,6 +61,7 @@ impl ErrorCode {
             Self::UNKNOWN_CLIENT => "unknown client",
             Self::TOPIC_MISMATCH => "topic mismatch",
             Self::SLOW_CONSUMER => "slow consumer",
+            Self::UNKNOWN_OBJECT_TYPE => "unknown object type",
             _ => return None,
         })
     }
@@ -142,6 +145,23 @@ pub enum Request {
         /// Player to remove.
         client: ClientId,
     },
+    /// Register an object type, or get the id of the existing one with the same name and
+    /// layout. Answered by [`ServerMessage::ObjectTypeRegistered`].
+    RegisterObjectType {
+        /// The type.
+        object_type: ObjectType,
+    },
+    /// Create an object: a root topic `name`, placed at `position` with the type's first
+    /// level radius, and one topic `name/<field>` per field. Answered by
+    /// [`ServerMessage::ObjectCreated`]. Move it with a placement update on the root.
+    CreateObject {
+        /// Its type.
+        object_type: ObjectTypeId,
+        /// Root topic name. Must not exist yet, nor any topic under it.
+        name: TopicName,
+        /// Initial position.
+        position: Position,
+    },
 }
 
 impl Request {
@@ -156,7 +176,10 @@ impl Request {
     /// `TopicCreated` instead.
     #[must_use]
     pub fn expects_ok(&self) -> bool {
-        !matches!(self, Self::CreateTopic { .. })
+        !matches!(
+            self,
+            Self::CreateTopic { .. } | Self::RegisterObjectType { .. } | Self::CreateObject { .. }
+        )
     }
 }
 
@@ -167,6 +190,22 @@ pub enum ServerMessage {
     Welcome {
         /// Identifier assigned to this connection.
         client: ClientId,
+    },
+    /// Answer to [`Request::RegisterObjectType`].
+    ObjectTypeRegistered {
+        /// The request.
+        request: RequestId,
+        /// Type id (existing one if the same type was registered before).
+        object_type: ObjectTypeId,
+    },
+    /// Answer to [`Request::CreateObject`].
+    ObjectCreated {
+        /// The request.
+        request: RequestId,
+        /// Root topic: publish updates here.
+        object: TopicAlias,
+        /// Field topics, in the type's field order.
+        fields: Vec<TopicAlias>,
     },
     /// Answer to [`Request::CreateTopic`].
     TopicCreated {
@@ -188,6 +227,9 @@ pub enum ServerMessage {
         name: TopicName,
         /// Delivery mode.
         reliability: Reliability,
+        /// An object root: every message on it is a batch of field updates
+        /// (see [`crate::read_batch`]).
+        object: bool,
     },
     /// The client is no longer subscribed to a topic, or the topic was deleted.
     TopicLost {
@@ -228,6 +270,8 @@ mod id {
     pub(super) const SUBSCRIBE: u64 = 5;
     pub(super) const UNSUBSCRIBE: u64 = 6;
     pub(super) const CLEAR_CLIENT_POSITION: u64 = 7;
+    pub(super) const REGISTER_OBJECT_TYPE: u64 = 8;
+    pub(super) const CREATE_OBJECT: u64 = 9;
 
     pub(super) const WELCOME: u64 = 0;
     pub(super) const TOPIC_CREATED: u64 = 1;
@@ -237,6 +281,8 @@ mod id {
     pub(super) const ERROR: u64 = 5;
     pub(super) const CLIENT_CONNECTED: u64 = 6;
     pub(super) const CLIENT_DISCONNECTED: u64 = 7;
+    pub(super) const OBJECT_TYPE_REGISTERED: u64 = 8;
+    pub(super) const OBJECT_CREATED: u64 = 9;
 }
 
 /// Max length of [`ServerMessage::Error`] reasons. Longer reasons are truncated on encode.
@@ -275,6 +321,17 @@ fn get_required_request(buf: &mut impl Buf) -> Result<RequestId, DecodeError> {
     })
 }
 
+fn get_bool(buf: &mut impl Buf) -> Result<bool, DecodeError> {
+    match crate::types::get_u8(buf)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        v => Err(DecodeError::InvalidValue {
+            what: "object flag",
+            value: v.into(),
+        }),
+    }
+}
+
 fn finish<T>(body: &Bytes, msg: T) -> Result<T, DecodeError> {
     match body.remaining() {
         0 => Ok(msg),
@@ -308,6 +365,8 @@ impl ClientMessage {
             Request::Subscribe { .. } => id::SUBSCRIBE,
             Request::Unsubscribe { .. } => id::UNSUBSCRIBE,
             Request::ClearClientPosition { .. } => id::CLEAR_CLIENT_POSITION,
+            Request::RegisterObjectType { .. } => id::REGISTER_OBJECT_TYPE,
+            Request::CreateObject { .. } => id::CREATE_OBJECT,
         };
         frame(buf, ty, |b| {
             put_request(b, id);
@@ -331,6 +390,16 @@ impl ClientMessage {
                     put_str(b, filter.as_str());
                 }
                 Request::ClearClientPosition { client } => put_client(b, *client),
+                Request::RegisterObjectType { object_type } => object_type.encode(b),
+                Request::CreateObject {
+                    object_type,
+                    name,
+                    position,
+                } => {
+                    varint::put(b, object_type.0.into());
+                    put_str(b, name.as_str());
+                    position.encode(b);
+                }
             }
         });
     }
@@ -357,7 +426,7 @@ impl ClientMessage {
             };
             return finish(&body, msg);
         }
-        if !(id::CREATE_TOPIC..=id::CLEAR_CLIENT_POSITION).contains(&ty) {
+        if !(id::CREATE_TOPIC..=id::CREATE_OBJECT).contains(&ty) {
             return Err(DecodeError::UnknownMessageType(ty));
         }
         let id = get_required_request(b)?;
@@ -384,8 +453,16 @@ impl ClientMessage {
             id::UNSUBSCRIBE => Request::Unsubscribe {
                 filter: TopicFilter::decode(b)?,
             },
-            _ => Request::ClearClientPosition {
+            id::CLEAR_CLIENT_POSITION => Request::ClearClientPosition {
                 client: ClientId::decode(b)?,
+            },
+            id::REGISTER_OBJECT_TYPE => Request::RegisterObjectType {
+                object_type: ObjectType::decode(b)?,
+            },
+            _ => Request::CreateObject {
+                object_type: ObjectTypeId(varint::get_u32(b, "object type")?),
+                name: TopicName::decode(b)?,
+                position: Position::decode(b)?,
             },
         };
         finish(&body, Self::Request { id, request })
@@ -402,14 +479,35 @@ impl ServerMessage {
                 put_alias(b, *topic);
             }),
             Self::Ok { request } => frame(buf, id::OK, |b| put_request(b, Some(*request))),
+            Self::ObjectTypeRegistered {
+                request,
+                object_type,
+            } => frame(buf, id::OBJECT_TYPE_REGISTERED, |b| {
+                put_request(b, Some(*request));
+                varint::put(b, object_type.0.into());
+            }),
+            Self::ObjectCreated {
+                request,
+                object,
+                fields,
+            } => frame(buf, id::OBJECT_CREATED, |b| {
+                put_request(b, Some(*request));
+                put_alias(b, *object);
+                varint::put(b, fields.len() as u64);
+                for f in fields {
+                    put_alias(b, *f);
+                }
+            }),
             Self::TopicDiscovered {
                 topic,
                 name,
                 reliability,
+                object,
             } => frame(buf, id::TOPIC_DISCOVERED, |b| {
                 put_alias(b, *topic);
                 put_str(b, name.as_str());
                 reliability.encode(b);
+                b.put_u8(u8::from(*object));
             }),
             Self::TopicLost { topic } => frame(buf, id::TOPIC_LOST, |b| put_alias(b, *topic)),
             Self::Error {
@@ -452,6 +550,21 @@ impl ServerMessage {
                 topic: TopicAlias::decode(b)?,
                 name: TopicName::decode(b)?,
                 reliability: Reliability::decode(b)?,
+                object: get_bool(b)?,
+            },
+            id::OBJECT_TYPE_REGISTERED => Self::ObjectTypeRegistered {
+                request: get_required_request(b)?,
+                object_type: ObjectTypeId(varint::get_u32(b, "object type")?),
+            },
+            id::OBJECT_CREATED => Self::ObjectCreated {
+                request: get_required_request(b)?,
+                object: TopicAlias::decode(b)?,
+                fields: {
+                    let n = varint::get_len(b, crate::MAX_FIELDS)?;
+                    (0..n)
+                        .map(|_| TopicAlias::decode(b))
+                        .collect::<Result<_, _>>()?
+                },
             },
             id::TOPIC_LOST => Self::TopicLost {
                 topic: TopicAlias::decode(b)?,
@@ -645,6 +758,34 @@ pub(crate) mod tests {
                         }
                     }
                 ),
+                (
+                    name(),
+                    proptest::collection::vec(("[a-z]{1,8}", reliability()), 1..5)
+                )
+                    .prop_map(|(name, fs)| {
+                        let fields = fs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (n, reliability))| crate::ObjectField {
+                                name: format!("{n}{i}"),
+                                reliability,
+                                level: u8::try_from(i % 2).unwrap_or(0),
+                            })
+                            .collect();
+                        Request::RegisterObjectType {
+                            object_type: ObjectType::new(name, vec![30.0, 12.0], fields).unwrap(),
+                        }
+                    }),
+                (any::<u32>(), name()).prop_map(|(t, name)| Request::CreateObject {
+                    object_type: ObjectTypeId(t),
+                    name,
+                    position: crate::Position {
+                        world: 1,
+                        x: 1.0,
+                        y: 2.0,
+                        z: 3.0
+                    },
+                }),
                 alias().prop_map(|topic| Request::DeleteTopic { topic }),
                 (client(), alias())
                     .prop_map(|(client, topic)| Request::SubscribeClient { client, topic }),
@@ -679,13 +820,34 @@ pub(crate) mod tests {
                 (request_id(), alias())
                     .prop_map(|(request, topic)| ServerMessage::TopicCreated { request, topic }),
                 request_id().prop_map(|request| ServerMessage::Ok { request }),
-                (alias(), name(), reliability()).prop_map(|(topic, name, reliability)| {
-                    ServerMessage::TopicDiscovered {
-                        topic,
-                        name,
-                        reliability,
+                (alias(), name(), reliability(), any::<bool>()).prop_map(
+                    |(topic, name, reliability, object)| {
+                        ServerMessage::TopicDiscovered {
+                            topic,
+                            name,
+                            reliability,
+                            object,
+                        }
+                    }
+                ),
+                (request_id(), any::<u32>()).prop_map(|(request, t)| {
+                    ServerMessage::ObjectTypeRegistered {
+                        request,
+                        object_type: ObjectTypeId(t),
                     }
                 }),
+                (
+                    request_id(),
+                    alias(),
+                    proptest::collection::vec(alias(), 0..8)
+                )
+                    .prop_map(|(request, object, fields)| {
+                        ServerMessage::ObjectCreated {
+                            request,
+                            object,
+                            fields,
+                        }
+                    }),
                 alias().prop_map(|topic| ServerMessage::TopicLost { topic }),
                 (
                     proptest::option::of(request_id()),

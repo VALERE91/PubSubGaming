@@ -10,18 +10,18 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pubsub_proto::{
-    ClientId, ClientMessage, DecodeError, ErrorCode, FrameReader, Input, Message, Placement,
-    PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage, ServerSession,
-    TopicAlias, TopicStreamReader, read_datagram,
+    ClientId, ClientMessage, DecodeError, ErrorCode, FrameReader, Input, Message, ObjectTypeId,
+    Placement, Position, PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage,
+    ServerSession, TopicAlias, TopicName, TopicStreamReader, WorldPlacement, read_datagram,
 };
 use tracing::{Instrument, debug, info};
 
 use crate::metrics::Metrics;
 use crate::peer::{Link, Peer};
-use crate::registry::{Created, Registry};
+use crate::registry::{Created, ObjectError, Registry};
 use crate::relevancy::{PosCmd, RelCmd};
 use crate::server::State;
-use crate::shard::ShardCmd;
+use crate::shard::{FieldSpec, ShardCmd};
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -333,53 +333,26 @@ async fn request_reply(
             name,
             reliability,
             placement,
-        } => {
-            let mut reg = state.registry.lock().await;
-            let topic = match reg.create(&name, reliability, placement) {
-                Created::Existing(topic) => topic,
-                Created::Mismatch => {
-                    return error(id, ErrorCode::TOPIC_MISMATCH, "existing topic differs");
-                }
-                Created::New(topic) => {
-                    let cmd = ShardCmd::Create {
-                        topic,
-                        name: name.clone(),
-                        reliability,
-                    };
-                    state.shards.send(topic, cmd).await;
-                    if let Placement::World(p) = placement {
-                        let _ = state.relevancy.send(RelCmd::WorldTopic(topic, p));
-                        // It may now be the nearest placed ancestor of existing topics.
-                        attach(state, &reg, &inheriting(&reg, topic));
-                    } else {
-                        attach(state, &reg, &[topic]);
-                    }
-                    for c in reg.filter_subscribers(&name) {
-                        if let Some(peer) = state.peer(c) {
-                            state
-                                .shards
-                                .send(topic, ShardCmd::Subscribe { topic, peer })
-                                .await;
-                        }
-                    }
-                    topic
-                }
-            };
-            ServerMessage::TopicCreated { request: id, topic }
-        }
-        Request::DeleteTopic { topic } => {
-            let mut reg = state.registry.lock().await;
-            // Descendants that inherited from it move to the next placed ancestor up, if any.
-            if reg.get(topic).is_none() {
-                return error(id, ErrorCode::UNKNOWN_TOPIC, "unknown topic");
+        } => create_topic(state, id, name, reliability, placement).await,
+        Request::RegisterObjectType { object_type } => {
+            match state.registry.lock().await.register_type(object_type) {
+                Some(object_type) => ServerMessage::ObjectTypeRegistered {
+                    request: id,
+                    object_type,
+                },
+                None => error(
+                    id,
+                    ErrorCode::TOPIC_MISMATCH,
+                    "existing object type differs",
+                ),
             }
-            let orphans = inheriting(&reg, topic);
-            reg.delete(topic);
-            state.shards.send(topic, ShardCmd::Delete { topic }).await;
-            let _ = state.relevancy.send(RelCmd::RemoveTopic(topic));
-            attach(state, &reg, &orphans);
-            ok
         }
+        Request::CreateObject {
+            object_type,
+            name,
+            position,
+        } => create_object(state, id, object_type, name, position).await,
+        Request::DeleteTopic { topic } => delete_topic(state, id, topic).await,
         Request::SubscribeClient { client, topic }
         | Request::UnsubscribeClient { client, topic } => {
             let subscribe = matches!(request, Request::SubscribeClient { .. });
@@ -426,6 +399,147 @@ async fn request_reply(
             }
             ok
         }
+    }
+}
+
+/// Creates a topic (or finds the identical one).
+async fn create_topic(
+    state: &State,
+    id: RequestId,
+    name: TopicName,
+    reliability: Reliability,
+    placement: Placement,
+) -> ServerMessage {
+    let mut reg = state.registry.lock().await;
+    let topic = match reg.create(&name, reliability, placement) {
+        Created::Existing(topic) => topic,
+        Created::Mismatch => {
+            return error(id, ErrorCode::TOPIC_MISMATCH, "existing topic differs");
+        }
+        Created::New(topic) => {
+            let cmd = ShardCmd::Create {
+                topic,
+                name: name.clone(),
+                reliability,
+            };
+            state.shards.send(topic, cmd).await;
+            if let Placement::World(p) = placement {
+                let _ = state.relevancy.send(RelCmd::WorldTopic(topic, p));
+                // It may now be the nearest placed ancestor of existing topics.
+                attach(state, &reg, &inheriting(&reg, topic));
+            } else {
+                attach(state, &reg, &[topic]);
+            }
+            for c in reg.filter_subscribers(&name) {
+                if let Some(peer) = state.peer(c) {
+                    state
+                        .shards
+                        .send(topic, ShardCmd::Subscribe { topic, peer })
+                        .await;
+                }
+            }
+            topic
+        }
+    };
+    ServerMessage::TopicCreated { request: id, topic }
+}
+
+/// Deletes a topic; deleting an object root deletes its fields.
+async fn delete_topic(state: &State, id: RequestId, topic: TopicAlias) -> ServerMessage {
+    let mut reg = state.registry.lock().await;
+    // Descendants that inherited from it move to the next placed ancestor up, if any.
+    let Some(meta) = reg.get(topic) else {
+        return error(id, ErrorCode::UNKNOWN_TOPIC, "unknown topic");
+    };
+    if meta.field_of.is_some() {
+        return error(
+            id,
+            ErrorCode::NOT_PERMITTED,
+            "delete the object, not its field",
+        );
+    }
+    let fields = meta
+        .object
+        .as_ref()
+        .map(|(_, f)| f.clone())
+        .unwrap_or_default();
+    let orphans: Vec<_> = inheriting(&reg, topic)
+        .into_iter()
+        .filter(|t| !fields.contains(t))
+        .collect();
+    for &t in fields.iter().chain([&topic]) {
+        reg.delete(t);
+        state.shards.send(t, ShardCmd::Delete { topic: t }).await;
+        let _ = state.relevancy.send(RelCmd::RemoveTopic(t));
+    }
+    attach(state, &reg, &orphans);
+    ServerMessage::Ok { request: id }
+}
+
+/// Creates an object: registry, its shard, relevancy and matching filters.
+async fn create_object(
+    state: &State,
+    id: RequestId,
+    object_type: ObjectTypeId,
+    name: TopicName,
+    position: Position,
+) -> ServerMessage {
+    let mut reg = state.registry.lock().await;
+    let (root, fields) = match reg.create_object(object_type, &name, state.config.shard_count()) {
+        Ok(created) => created,
+        Err(ObjectError::UnknownType) => {
+            return error(id, ErrorCode::UNKNOWN_OBJECT_TYPE, "unknown object type");
+        }
+        Err(ObjectError::NameTaken) => {
+            return error(
+                id,
+                ErrorCode::TOPIC_MISMATCH,
+                "name or a topic under it exists",
+            );
+        }
+    };
+    let Some(t) = reg.object_type(object_type) else {
+        return error(id, ErrorCode::UNKNOWN_OBJECT_TYPE, "unknown object type");
+    };
+    let levels = t.levels().len();
+    let radius = t.levels()[0];
+    let specs = fields
+        .iter()
+        .zip(t.fields())
+        .filter_map(|(&alias, f)| {
+            Some(FieldSpec {
+                alias,
+                name: reg.get(alias)?.name.clone(),
+                reliability: f.reliability,
+                level: f.level,
+            })
+        })
+        .collect();
+    let cmd = ShardCmd::CreateObject {
+        root,
+        name: name.clone(),
+        levels,
+        fields: specs,
+    };
+    state.shards.send(root, cmd).await;
+    let placement = WorldPlacement { position, radius };
+    let _ = state.relevancy.send(RelCmd::WorldTopic(root, placement));
+    attach(state, &reg, &fields);
+    for &topic in std::iter::once(&root).chain(&fields) {
+        let Some(meta) = reg.get(topic) else { continue };
+        for c in reg.filter_subscribers(&meta.name) {
+            if let Some(peer) = state.peer(c) {
+                state
+                    .shards
+                    .send(topic, ShardCmd::Subscribe { topic, peer })
+                    .await;
+            }
+        }
+    }
+    ServerMessage::ObjectCreated {
+        request: id,
+        object: root,
+        fields,
     }
 }
 
