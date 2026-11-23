@@ -107,6 +107,10 @@ impl Listener {
         }
         let global = pubsub_net::gns::init().map_err(Error::Gns)?;
         pubsub_net::gns::set_poll_interval(Duration::from_micros(config.poll_us));
+        pubsub_net::gns::set_topic_lanes(match state.config.isolation {
+            crate::config::Isolation::Topic => config.topic_lanes,
+            crate::config::Isolation::Connection => 1,
+        });
         let socket = GnsSocket::new(global)
             .listen(config.listen.ip(), config.listen.port())
             .map_err(|e| Error::Gns(format!("listening on {}: {e:?}", config.listen)))?;

@@ -237,7 +237,7 @@ impl Client {
         let linger = config.send_linger;
         let c = conn.clone();
         tokio::spawn(async move {
-            pubsub_net::send_loop(c, &s.outbox, send, linger).await;
+            pubsub_net::send_loop(c, &s.outbox, send, linger, false).await;
         });
         tokio::spawn(control_reader(
             shared.clone(),

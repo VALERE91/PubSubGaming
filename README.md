@@ -38,6 +38,7 @@ libclang-dev`).
 listen = "0.0.0.0:4434"   # GNS cannot use port 0
 insecure = true           # required: without Steam, GNS connections are unauthenticated
 poll_us = 200             # polling interval: GNS has no wakeup (0 = busy polling)
+topic_lanes = 8           # lanes reliable topics spread over (1-253)
 ```
 
 ```sh
@@ -45,10 +46,29 @@ cargo run --release -p pubsub-server --features gns -- --config broker.toml
 cargo run --release -p pubsub-loadgen --features gns -- --transport gns --server 127.0.0.1:4434
 ```
 
-Clients pick it with `ClientConfig::transport = Transport::Gns`. Current limits: all traffic
-shares one GNS lane (GNS 1.6.0 drops connections that mix lanes and unreliable messages), so a
-loss stalls every reliable topic; receive polling adds up to `poll_us` (clients:
+Clients pick it with `ClientConfig::transport = Transport::Gns`. Control and datagrams have a
+lane each; reliable topics spread over `topic_lanes` ordered lanes (`alias % topic_lanes`), so
+topics sharing a lane stall together. GNS 1.6.0 mis-encodes lanes 8 and above: the build uses
+a patched copy (`third_party/README.md`). Receive polling adds up to `poll_us` (clients:
 `pubsub_client::set_gns_poll_interval`, loadgen `--gns-poll-us`).
+
+### Isolation
+
+`isolation` (top level of `broker.toml`) sets what a loss on reliable data may stall, toward
+every client: `"topic"` (default; one QUIC stream per topic or object, `topic_lanes` GNS
+lanes) or `"connection"` (one shared QUIC stream, one GNS lane: the classic single reliable
+channel). It exists to compare transports at equal isolation.
+
+## Objects
+
+For game-object publishers: a dedicated server registers an `ObjectType` once (fields with a
+reliability and a level of detail; levels are decreasing radii), then creates instances. An
+instance is a root topic plus one ordinary topic per field (`P42/Life`), so filters and
+discovery see them. `publish_object(root, fields)` sends any subset of fields atomically per
+channel: the reliable ones in one stream frame, the unreliable ones in one datagram. Players
+get `ClientEvent::Object` holding the fields of the levels their distance allows, and one
+snapshot of a level's retained fields when they enter it. Dedicated servers subscribed by
+filter must match the root to receive updates.
 
 ## Load testing
 
