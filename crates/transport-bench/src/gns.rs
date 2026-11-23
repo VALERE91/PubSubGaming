@@ -4,13 +4,14 @@
 //! group) and sleeps `poll` between empty passes. That interval is GNS's latency/CPU
 //! trade-off, swept with `--gns-poll-us`.
 //!
-//! Lanes are off by default: GNS 1.6.0 sometimes drops multi-lane connections carrying
-//! unreliable messages ("SNP decode unreliable msgnum underflow"). `--gns-lanes 2` puts
-//! reliable messages on their own lane, as in the CoG study, to reproduce it.
+//! Lanes are off by default (one lane). `--gns-lanes N` configures N lanes: unreliable
+//! messages stay on lane 0 and reliable messages rotate over lanes 1..N-1, which exercises
+//! high lane numbers. GNS 1.6.0 broke every connection using lane 8 or above (mis-encoded
+//! lane header, "SNP decode unreliable msgnum underflow"); the vendored copy is patched.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -32,13 +33,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Lane count, set once from the command line.
 static LANES: AtomicU16 = AtomicU16::new(1);
+/// Round-robin position of reliable messages over lanes 1..LANES-1.
+static NEXT_LANE: AtomicU32 = AtomicU32::new(0);
 /// `SendRateMin` in bytes/s; 0 keeps GNS's default (256 KB/s).
 static SEND_RATE_MIN: OnceLock<i32> = OnceLock::new();
 
 /// Applies the GNS options; call before `serve` or `Connector::new`.
 pub(crate) fn configure(poll_us: u64, lanes: u16, send_rate_min: i32) {
     pubsub_net::gns::set_poll_interval(Duration::from_micros(poll_us));
-    LANES.store(lanes.clamp(1, 2), Ordering::Relaxed);
+    LANES.store(lanes.clamp(1, 255), Ordering::Relaxed);
     let _ = SEND_RATE_MIN.set(send_rate_min);
 }
 
@@ -59,18 +62,27 @@ fn init() -> Result<&'static GnsGlobal, crate::Error> {
 }
 
 fn lanes<S: IsReady>(socket: &GnsSocket<S>, conn: GnsConnection) {
-    if LANES.load(Ordering::Relaxed) == 2 {
-        let _ = socket.configure_connection_lanes(conn, &[GnsLane::new(0, 1); 2]);
+    let n = LANES.load(Ordering::Relaxed);
+    if n > 1 {
+        let _ = socket.configure_connection_lanes(conn, &vec![GnsLane::new(0, 1); n.into()]);
     }
 }
 
 fn send<S: IsReady>(socket: &GnsSocket<S>, conn: GnsConnection, ch: Channel, msg: &[u8]) {
     let (flags, lane) = match ch {
         Channel::Unreliable => (SendFlags::UNRELIABLE | SendFlags::NO_NAGLE, 0),
-        Channel::Reliable => (
-            SendFlags::RELIABLE | SendFlags::NO_NAGLE,
-            u16::from(LANES.load(Ordering::Relaxed) == 2),
-        ),
+        Channel::Reliable => {
+            let n = u32::from(LANES.load(Ordering::Relaxed));
+            let lane = if n > 1 {
+                1 + NEXT_LANE.fetch_add(1, Ordering::Relaxed) % (n - 1)
+            } else {
+                0
+            };
+            (
+                SendFlags::RELIABLE | SendFlags::NO_NAGLE,
+                u16::try_from(lane).unwrap_or(0),
+            )
+        }
     };
     let Ok(global) = GnsGlobal::get() else { return };
     let m = global
