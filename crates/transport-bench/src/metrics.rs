@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
-pub(crate) use pubsub_resources::{Resources, Sampler};
+pub(crate) use pubsub_resources::{Resources, Sampler, unix_ms};
 use serde::Serialize;
 
 use crate::wire::Channel;
@@ -89,6 +89,8 @@ pub(crate) struct Report {
     pub(crate) run: RunInfo,
     pub(crate) host: Host,
     pub(crate) window_s: f64,
+    /// Wall-clock bounds of the measured window, to cut external samplers (perf) to it.
+    pub(crate) window_unix_ms: [u64; 2],
     pub(crate) resources: Resources,
     pub(crate) sent: Counts,
     pub(crate) received: Counts,
