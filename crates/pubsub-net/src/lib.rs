@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bytes::{Bytes, BytesMut};
 use pubsub_proto::{
     ClientId, ClientMessage, DatagramWriter, EncodeError, Reliability, ServerMessage, TopicAlias,
-    put_frame_header, put_stream_header,
+    put_frame_header, put_shared_frame_header, put_shared_stream_header, put_stream_header,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Notify;
@@ -434,6 +434,9 @@ impl<C> Outbox<C> {
 
 /// Drains `outbox` onto `conn` until the connection ends or a write fails.
 ///
+/// Reliable messages go on one stream per topic, or with `shared_stream` all on one stream
+/// (per-connection isolation: a loss stalls every reliable topic, like a single GNS lane).
+///
 /// After a wakeup the task waits `linger` (or yields once if zero) before draining, so
 /// messages produced in the same instant by different tasks (e.g. one tick fanned out by
 /// several shards) leave in the same packets. Fewer, fuller packets is what makes the send
@@ -443,6 +446,7 @@ pub async fn send_loop<C: ControlFrame>(
     outbox: &Outbox<C>,
     mut control: quinn::SendStream,
     linger: std::time::Duration,
+    shared_stream: bool,
 ) {
     let mut streams: HashMap<TopicAlias, quinn::SendStream> = HashMap::new();
     let mut buf = BytesMut::new();
@@ -457,7 +461,12 @@ pub async fn send_loop<C: ControlFrame>(
             tokio::time::sleep(linger).await;
         }
         let batch = outbox.take();
-        if let Err(e) = flush(&conn, batch, &mut control, &mut streams, &mut buf).await {
+        let flushed = if shared_stream {
+            flush_shared(&conn, batch, &mut control, &mut streams, &mut buf).await
+        } else {
+            flush(&conn, batch, &mut control, &mut streams, &mut buf).await
+        };
+        if let Err(e) = flushed {
             debug!("send loop ended: {e}");
             return;
         }
@@ -526,6 +535,52 @@ async fn flush<C: ControlFrame>(
         if let Some(mut s) = streams.remove(&topic) {
             let _ = s.finish();
         }
+    }
+    Ok(())
+}
+
+/// [`flush`] with every reliable message on one shared stream, kept under the reserved alias.
+async fn flush_shared<C: ControlFrame>(
+    conn: &quinn::Connection,
+    batch: Batch<C>,
+    control: &mut quinn::SendStream,
+    streams: &mut HashMap<TopicAlias, quinn::SendStream>,
+    buf: &mut BytesMut,
+) -> Result<(), quinn::WriteError> {
+    let reliable = Batch {
+        control: batch.control,
+        unreliable: batch.unreliable,
+        reliable: Vec::new(),
+        finish: Vec::new(),
+    };
+    flush(conn, reliable, control, streams, buf).await?;
+    if batch.reliable.is_empty() {
+        return Ok(());
+    }
+    let key = TopicAlias::POSITIONS;
+    let mut c = Vec::with_capacity(2 * batch.reliable.len() + 1);
+    if let std::collections::hash_map::Entry::Vacant(e) = streams.entry(key) {
+        let s = conn
+            .open_uni()
+            .await
+            .map_err(quinn::WriteError::ConnectionLost)?;
+        put_shared_stream_header(buf);
+        c.push(buf.split().freeze());
+        e.insert(s);
+    }
+    for d in batch.reliable {
+        put_shared_frame_header(buf, d.topic, d.publisher, d.payload.len());
+        c.push(buf.split().freeze());
+        c.push(d.payload);
+    }
+    if let Some(stream) = streams.get_mut(&key)
+        && let Err(e) = stream.write_all_chunks(&mut c).await
+    {
+        if matches!(e, quinn::WriteError::ConnectionLost(_)) {
+            return Err(e);
+        }
+        // The peer stopped the stream: the next batch opens a new one.
+        streams.remove(&key);
     }
     Ok(())
 }

@@ -122,9 +122,11 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
     let peer = register(state, &mut session, role, Link::Quic(conn.clone()));
     let p = peer.clone();
     let linger = Duration::from_micros(state.config.send_linger_us);
+    let shared = state.config.isolation == crate::config::Isolation::Connection;
     let conn = conn.clone();
     tokio::spawn(
-        async move { pubsub_net::send_loop(conn, &p.outbox, send, linger).await }.in_current_span(),
+        async move { pubsub_net::send_loop(conn, &p.outbox, send, linger, shared).await }
+            .in_current_span(),
     );
     Ok((peer, recv, frames, session))
 }

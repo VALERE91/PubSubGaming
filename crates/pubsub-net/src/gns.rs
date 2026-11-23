@@ -4,14 +4,13 @@
 //! - [`CONTROL`]: control frames, reliable, lane 0 (like the QUIC control stream).
 //! - [`DATAGRAM`]: a packed datagram (same format as QUIC datagrams), unreliable, lane 1.
 //! - [`TOPIC`]: `[topic alias: varint]` then a chunk of that topic's stream bytes (frames, as
-//!   on a QUIC topic stream), reliable, on lane `2 + topic % TOPIC_LANES`. Lanes are ordered,
+//!   on a QUIC topic stream), reliable, on lane `2 + topic % topic_lanes`. Lanes are ordered,
 //!   so each topic's chunks arrive in order and the receiver keeps one stream reader per
-//!   topic; a stalled topic only blocks the topics sharing its lane.
+//!   topic; a stalled topic only blocks the topics sharing its lane. An object's updates use
+//!   its root topic's lane. One topic lane ([`set_topic_lanes`]) is per-connection isolation,
+//!   like QUIC's shared stream.
 //!
-//! Lanes are off for now ([`LANES`]): GNS 1.6.0 sometimes mis-decodes unreliable messages on
-//! a multi-lane connection ("SNP decode unreliable msgnum underflow") and drops it (23 of 90
-//! loadgen players with lanes, 0 of 90 without). Everything then shares lane 0: one ordered
-//! reliable stream, so a loss stalls every reliable topic, unlike QUIC.
+//! Lanes need the patched GNS (`[patch.crates-io]`): GNS 1.6.0 mis-encodes lanes 8 and above.
 //! - [`END_TOPIC`]: `[topic alias]`, on the topic's lane: the topic stream is finished.
 
 use std::collections::HashMap;
@@ -38,13 +37,26 @@ pub const DATAGRAM: u8 = 2;
 /// End of a reliable topic stream.
 pub const END_TOPIC: u8 = 3;
 
-/// Lanes for reliable topics (after the control and datagram lanes).
-pub const TOPIC_LANES: u16 = 8;
-/// shortcut: off until GNS fixes unreliable messages on multi-lane connections (see the
-/// module doc); flip it once the bundled GNS has the fix and rerun the loadgen.
-pub const LANES: bool = false;
+/// Lanes for reliable topics (after the control and datagram lanes); see [`set_topic_lanes`].
+static TOPIC_LANES: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(8);
+/// Most topic lanes: GNS allows 255 lanes, two go to control and datagrams.
+pub const MAX_TOPIC_LANES: u16 = 253;
 const CONTROL_LANE: u16 = 0;
-const DATAGRAM_LANE: u16 = if LANES { 1 } else { 0 };
+const DATAGRAM_LANE: u16 = 1;
+
+/// Sets how many lanes reliable topics spread over (process-wide, for connections configured
+/// afterwards; clamped to 1..=[`MAX_TOPIC_LANES`]). More lanes isolate more topics from each
+/// other's losses, at a memory and scheduling cost per lane. Default 8.
+pub fn set_topic_lanes(n: u16) {
+    TOPIC_LANES.store(
+        n.clamp(1, MAX_TOPIC_LANES),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn topic_lanes() -> u16 {
+    TOPIC_LANES.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Reliable bytes GNS may hold unsent before the send loop stops draining the outbox. Past
 /// it the outbox fills: `publish` reports it full, and the broker kicks slow consumers, as
 /// with QUIC flow control. GNS's own buffer (`SendBufferSize`) stays a hard cap above it.
@@ -119,22 +131,16 @@ pub fn configure_lanes<S: IsReady>(
     socket: &GnsSocket<S>,
     conn: GnsConnection,
 ) -> Result<(), String> {
-    if !LANES {
-        return Ok(());
-    }
-    let lanes = [GnsLane::new(0, 1); 2 + TOPIC_LANES as usize];
+    let lanes = vec![GnsLane::new(0, 1); 2 + usize::from(topic_lanes())];
     socket
         .configure_connection_lanes(conn, &lanes)
         .map_err(|e| format!("{e:?}"))
 }
 
 fn lane(topic: TopicAlias) -> u16 {
-    if !LANES {
-        return CONTROL_LANE;
-    }
-    // The modulo keeps the value below TOPIC_LANES, so the cast never truncates.
+    // The modulo keeps the value below the lane count (a u16), so the cast never truncates.
     #[allow(clippy::cast_possible_truncation)]
-    let l = (topic.0 % u32::from(TOPIC_LANES)) as u16;
+    let l = (topic.0 % u32::from(topic_lanes())) as u16;
     2 + l
 }
 

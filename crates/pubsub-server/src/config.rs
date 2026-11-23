@@ -64,6 +64,21 @@ pub struct Config {
     pub resource_log_ms: u64,
     /// Also accept clients over Valve `GameNetworkingSockets` (needs the `gns` cargo feature).
     pub gns: Option<GnsConfig>,
+    /// What a loss on one reliable stream may stall, toward every client (an experiment
+    /// factor). `topic`: one QUIC stream per topic (objects: per object) and
+    /// `gns.topic_lanes` GNS lanes. `connection`: one shared QUIC stream and one GNS lane.
+    pub isolation: Isolation,
+}
+
+/// Head-of-line blocking scope of reliable data. See [`Config::isolation`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    /// One stream per topic (and per object); GNS: `gns.topic_lanes` lanes.
+    #[default]
+    Topic,
+    /// Every reliable topic on one stream; GNS: one lane.
+    Connection,
 }
 
 /// A `GameNetworkingSockets` listener, served alongside QUIC by the same broker.
@@ -80,10 +95,19 @@ pub struct GnsConfig {
     /// on): shorter cuts latency, costs idle CPU; 0 polls without sleeping.
     #[serde(default = "default_poll_us")]
     pub poll_us: u64,
+    /// Lanes reliable topics spread over (topic `alias % topic_lanes`), 1 to 253. Each lane
+    /// is ordered: topics sharing one stall together. Ignored (1) with
+    /// `isolation = "connection"`.
+    #[serde(default = "default_topic_lanes")]
+    pub topic_lanes: u16,
 }
 
 fn default_poll_us() -> u64 {
     200
+}
+
+fn default_topic_lanes() -> u16 {
+    8
 }
 
 /// TLS certificate source.
@@ -137,6 +161,7 @@ impl Default for Config {
             resource_log: None,
             resource_log_ms: 1000,
             gns: None,
+            isolation: Isolation::Topic,
         }
     }
 }
