@@ -8,16 +8,19 @@
 //! With `--objects`, each player is one pubsub object ([`arena_3d::player_type`]) and every
 //! update goes out as an atomic object update.
 //!
-//! Usage: `arena-server --token secret [--objects] [--transport quic|gns] [--broker addr]
-//! [--cert cert.der]`
+//! Load-test options: `--view <m>` (player relevancy radius, default 30: how many
+//! neighbours each player sees; Life stays at 40 % of it), `--tick-hz <hz>` (default 30).
+//!
+//! Usage: `arena-server --token secret [--objects] [--view m] [--tick-hz hz]
+//! [--transport quic|gns] [--broker addr] [--cert cert.der]`
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use arena_3d::{
     COOLDOWN, DAMAGE, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, Spawn, State, TICK_HZ,
-    TopicKind, Vec2, arena, client_config, forward, placement, position, ray, ray_hits,
-    spawn_point, step,
+    TopicKind, Vec2, arena, client_config, forward, placement_r, position, ray, ray_hits,
+    spawn_point, step_dt,
 };
 use pubsub_client::{
     ClientEvent, ClientId, ObjectTypeId, Placement, Reliability, Reply, Request, RequestId, Role,
@@ -68,6 +71,10 @@ struct Server {
     feed: TopicAlias,
     /// Objects mode: the player object type.
     object_type: Option<ObjectTypeId>,
+    /// Player relevancy radius.
+    view: f32,
+    /// Seconds per tick.
+    dt: f32,
 }
 
 /// Publishes values to some of a player's topics: one atomic object update in objects mode
@@ -103,8 +110,10 @@ fn main() {
             Placement::None,
         )
         .expect("create the feed");
+    let view: f32 = arena_3d::arg_or("--view", arena_3d::RADIUS);
+    let tick_hz: f64 = arena_3d::arg_or("--tick-hz", TICK_HZ);
     let object_type = arena_3d::flag("--objects").then(|| {
-        net.register_object_type(arena_3d::player_type())
+        net.register_object_type(arena_3d::player_type(view))
             .expect("register the player object type")
     });
     let mut s = Server {
@@ -117,9 +126,12 @@ fn main() {
         inputs: HashMap::new(),
         feed,
         object_type,
+        view,
+        #[allow(clippy::cast_possible_truncation)]
+        dt: (1.0 / tick_hz) as f32,
     };
     println!(
-        "arena server up, {} obstacles{}",
+        "arena server up, {} obstacles, view {view} m, {tick_hz} Hz{}",
         s.map.len(),
         if object_type.is_some() {
             ", players as objects"
@@ -127,7 +139,7 @@ fn main() {
             ""
         }
     );
-    let period = Duration::from_secs_f64(1.0 / TICK_HZ);
+    let period = Duration::from_secs_f64(1.0 / tick_hz);
     let mut deadline = Instant::now();
     let mut events = Vec::new();
     let mut report = Instant::now();
@@ -200,7 +212,7 @@ impl Server {
             (
                 TopicKind::Root(client),
                 Reliability::Reliable,
-                Placement::World(placement(pos)),
+                Placement::World(placement_r(pos, self.view)),
             ),
             (
                 TopicKind::State(client),
@@ -210,7 +222,7 @@ impl Server {
             (
                 TopicKind::Life(client),
                 Reliability::Reliable,
-                Placement::Radius(arena_3d::LIFE_RADIUS),
+                Placement::Radius(self.view * arena_3d::LIFE_RADIUS / arena_3d::RADIUS),
             ),
             (
                 TopicKind::Shot(client),
@@ -344,7 +356,7 @@ impl Server {
 
     fn simulate(&mut self) {
         self.tick += 1;
-        let dt = arena_3d::DT;
+        let dt = self.dt;
         let mut shots = Vec::new();
         for (&id, p) in &mut self.players {
             if !p.ready {
@@ -361,7 +373,7 @@ impl Server {
                 continue;
             }
             p.yaw = p.last.yaw;
-            let to = step(&self.map, p.pos, p.last.mv, p.yaw);
+            let to = step_dt(&self.map, p.pos, p.last.mv, p.yaw, dt);
             p.moving = to.distance_squared(p.pos) > 1e-6;
             p.pos = to;
             if p.last.fire && p.cooldown == 0.0 {
@@ -387,7 +399,9 @@ impl Server {
                 dead: p.dead_for.is_some(),
             };
             send(&self.net, objects, &p.topics, &[(STATE, &s.encode())]);
-            let _ = self.net.set_topic_placement(root, placement(p.pos));
+            let _ = self
+                .net
+                .set_topic_placement(root, placement_r(p.pos, self.view));
         }
         for (&id, p) in &self.players {
             let _ = self.net.set_client_position(id, position(p.pos));
