@@ -16,6 +16,10 @@ const T: Duration = Duration::from_secs(5);
 const TOKEN: &[u8] = b"secret";
 
 fn broker() -> (SocketAddr, CertificateDer<'static>) {
+    broker_with(|_| {})
+}
+
+fn broker_with(tweak: impl FnOnce(&mut Config)) -> (SocketAddr, CertificateDer<'static>) {
     let mut config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         server_tokens: vec!["secret".into()],
@@ -23,6 +27,7 @@ fn broker() -> (SocketAddr, CertificateDer<'static>) {
     };
     config.tls.dev = true;
     config.relevancy.tick_hz = 100;
+    tweak(&mut config);
     let server = Server::bind(config).unwrap();
     let out = (server.local_addr().unwrap(), server.certificate().clone());
     tokio::spawn(async move { server.run().await });
@@ -533,8 +538,19 @@ async fn object_update(c: &mut Client) -> Vec<(TopicAlias, bytes::Bytes)> {
 
 #[tokio::test]
 async fn objects_are_atomic_per_level_of_detail() {
+    objects_case(broker()).await;
+}
+
+#[tokio::test]
+async fn objects_over_a_shared_stream() {
+    objects_case(broker_with(|c| {
+        c.isolation = pubsub_server::Isolation::Connection;
+    }))
+    .await;
+}
+
+async fn objects_case(b: (SocketAddr, CertificateDer<'static>)) {
     use pubsub_client::{ObjectField, ObjectType};
-    let b = broker();
     let server = Client::connect(config(&b, Role::DedicatedServer))
         .await
         .unwrap();

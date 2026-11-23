@@ -360,7 +360,10 @@ fn network(
     let g = &mut *game;
     g.events.clear();
     net.0.poll_events(&mut g.events);
-    for e in std::mem::take(&mut g.events) {
+    for e in std::mem::take(&mut g.events)
+        .into_iter()
+        .flat_map(arena_3d::unpack)
+    {
         match e {
             ClientEvent::TopicDiscovered { topic, name, .. } => {
                 g.discovered += 1;
@@ -396,7 +399,7 @@ fn network(
                 Some(TopicKind::Life(id)) => {
                     g.players.entry(id).or_default().life = Life::decode(&m.payload);
                 }
-                Some(TopicKind::Root(id)) => {
+                Some(TopicKind::Root(id) | TopicKind::Spawn(id)) => {
                     g.players.entry(id).or_default().spawn = Spawn::decode(&m.payload);
                 }
                 Some(TopicKind::Shot(_)) => {

@@ -8,6 +8,7 @@ crates' build.
 ./run.sh            # broker + arena server + 40 headless bots + your window (QUIC)
 ./run.sh 150 gns    # 150 bots, players over GameNetworkingSockets
 HEADLESS=1 ./run.sh 200
+OBJECTS=1 ./run.sh  # each player is one pubsub object: atomic updates, Life as LOD level 1
 ```
 
 Controls: WASD, mouse aim (click to capture, Esc releases), click or space fires, Q/E turn,

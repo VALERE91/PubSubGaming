@@ -256,7 +256,9 @@ async fn play(mut c: Client, map: Arc<[Obstacle]>, measure_from: Instant, end: I
             }
             e = c.next_event() => {
                 let Some(e) = e else { break };
-                if !on_event(&mut bot, e, measuring.then_some(&mut stats)) {
+                if !arena_3d::unpack(e)
+                    .all(|e| on_event(&mut bot, e, measuring.then_some(&mut stats)))
+                {
                     stats.disconnected = true;
                     break;
                 }
@@ -299,7 +301,7 @@ fn on_event(bot: &mut Bot, e: ClientEvent, stats: Option<&mut Stats>) -> bool {
                 Some(TopicKind::Life(_)) => s.lives += 1,
                 Some(TopicKind::Shot(_)) => s.shots += 1,
                 Some(TopicKind::Feed) => s.feed += 1,
-                Some(TopicKind::Root(_)) => s.spawns += 1,
+                Some(TopicKind::Root(_) | TopicKind::Spawn(_)) => s.spawns += 1,
                 _ => {}
             }
         }
