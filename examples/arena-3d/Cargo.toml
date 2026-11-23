@@ -38,3 +38,7 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 # Bevy systems take Res<T> by value by design.
 needless_pass_by_value = "allow"
+
+# Same patched GameNetworkingSockets as the main workspace (lane header fix, lanes >= 8).
+[patch.crates-io]
+game-networking-sockets-sys = { git = "https://github.com/VALERE91/gns-rs", rev = "b147ce41a4ecffdc41c74a728e7c52233a60cf6c" }

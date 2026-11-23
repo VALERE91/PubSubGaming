@@ -56,3 +56,10 @@ debug = false
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# GameNetworkingSockets 1.6.0 (current upstream too) mis-encodes the lane-select header for
+# lanes >= 8 (header length measured from m_hdr[1]: the varint lane number is dropped), which
+# breaks connections using more than 8 lanes. game-networking-sockets-sys 0.3.0 from forks of
+# gns-rs and GameNetworkingSockets that carry the one-line fix (branch fix/lane-header).
+[patch.crates-io]
+game-networking-sockets-sys = { git = "https://github.com/VALERE91/gns-rs", rev = "b147ce41a4ecffdc41c74a728e7c52233a60cf6c" }
