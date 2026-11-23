@@ -309,16 +309,15 @@ impl Task {
                 handle_control(&self.shared, &mut self.frames, &self.events).await
             }
             Received::Datagram(d) => {
-                deliver_datagram(d, with_publisher, &self.events);
+                deliver_datagram(&self.shared, d, with_publisher, &self.events);
                 Ok(())
             }
             Received::Topic(msgs) => {
                 for m in msgs {
                     // Waiting here stops reading this connection; GNS buffers meanwhile.
-                    self.events
-                        .send(ClientEvent::Message(m))
-                        .await
-                        .map_err(|_| Stop)?;
+                    if let Some(e) = crate::client::event(&self.shared, m) {
+                        self.events.send(e).await.map_err(|_| Stop)?;
+                    }
                 }
                 Ok(())
             }

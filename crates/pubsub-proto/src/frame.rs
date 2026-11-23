@@ -77,9 +77,12 @@ impl FrameReader {
 
 /// Reads a reliable topic stream: `[topic alias: varint]`, then frames
 /// `[len: varint][publisher: varint, only toward dedicated servers][payload]`.
+/// A shared stream starts with alias 0 instead and names the topic in every frame:
+/// `[len: varint][topic alias: varint][publisher][payload]`.
 #[derive(Debug)]
 pub struct TopicStreamReader {
     frames: FrameReader,
+    /// The stream's topic once the header is read; [`TopicAlias::POSITIONS`] for a shared one.
     topic: Option<TopicAlias>,
     with_publisher: bool,
 }
@@ -89,12 +92,10 @@ impl TopicStreamReader {
     /// `with_publisher` when reading broker-to-dedicated-server streams.
     #[must_use]
     pub fn new(max_payload_len: usize, with_publisher: bool) -> Self {
-        // The frame also holds the publisher varint (8 bytes for u32 values >= 2^30).
-        let extra = if with_publisher {
-            varint::len(u32::MAX.into())
-        } else {
-            0
-        };
+        // The frame also holds the publisher varint (8 bytes for u32 values >= 2^30), and the
+        // topic on shared streams.
+        let id = varint::len(u32::MAX.into());
+        let extra = id + if with_publisher { id } else { 0 };
         Self {
             frames: FrameReader::new(max_payload_len + extra),
             topic: None,
@@ -112,10 +113,10 @@ impl TopicStreamReader {
         self.frames.buffer_mut()
     }
 
-    /// The stream's topic, once its header has been read.
+    /// The stream's topic, once its header has been read (`None` on a shared stream).
     #[must_use]
     pub fn topic(&self) -> Option<TopicAlias> {
-        self.topic
+        self.topic.filter(|&t| t != TopicAlias::POSITIONS)
     }
 
     /// Returns the next complete message, or `Ok(None)` if more bytes are needed.
@@ -130,10 +131,9 @@ impl TopicStreamReader {
             let Some((v, n)) = peek_varint(&self.frames.buf) else {
                 return Ok(None);
             };
-            // Alias 0 is the datagram-only position channel, never a stream.
+            // Alias 0 (the datagram-only position channel) marks a shared stream.
             let t = u32::try_from(v)
                 .ok()
-                .filter(|&a| a != TopicAlias::POSITIONS.0)
                 .map(TopicAlias)
                 .ok_or(DecodeError::InvalidValue {
                     what: "topic alias",
@@ -142,10 +142,23 @@ impl TopicStreamReader {
             self.frames.buf.advance(n);
             *self.topic.insert(t)
         };
-        self.frames
-            .next_frame()?
-            .map(|body| split_body(topic, body, self.with_publisher))
-            .transpose()
+        let Some(mut body) = self.frames.next_frame()? else {
+            return Ok(None);
+        };
+        let topic = if topic == TopicAlias::POSITIONS {
+            match varint::get_u32(&mut body, "topic alias")? {
+                0 => {
+                    return Err(DecodeError::InvalidValue {
+                        what: "topic alias",
+                        value: 0,
+                    });
+                }
+                t => TopicAlias(t),
+            }
+        } else {
+            topic
+        };
+        split_body(topic, body, self.with_publisher).map(Some)
     }
 
     /// See [`FrameReader::buffered`].
@@ -158,6 +171,25 @@ impl TopicStreamReader {
 /// Writes the header that opens a reliable topic stream.
 pub fn put_stream_header(buf: &mut impl BufMut, topic: TopicAlias) {
     varint::put(buf, topic.0.into());
+}
+
+/// Writes the header that opens a shared stream (every topic on one stream: per-connection
+/// isolation, like a single GNS lane).
+pub fn put_shared_stream_header(buf: &mut impl BufMut) {
+    varint::put(buf, TopicAlias::POSITIONS.0.into());
+}
+
+/// Writes the header of one frame on a shared stream; send the payload after it.
+pub fn put_shared_frame_header(
+    buf: &mut impl BufMut,
+    topic: TopicAlias,
+    publisher: Option<ClientId>,
+    payload_len: usize,
+) {
+    let len = varint::len(topic.0.into()) + body_len(publisher, payload_len);
+    varint::put(buf, len as u64);
+    varint::put(buf, topic.0.into());
+    put_publisher(buf, publisher);
 }
 
 /// Writes the header of one stream frame (length, then the publisher when sending to a
@@ -226,9 +258,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_position_alias_as_stream_topic() {
+    fn shared_stream_names_the_topic_in_each_frame() {
+        let mut b = Vec::new();
+        put_shared_stream_header(&mut b);
+        for (t, p) in [(3u32, &b"ab"[..]), (900, b""), (3, b"c")] {
+            put_shared_frame_header(&mut b, TopicAlias(t), Some(ClientId(7)), p.len());
+            b.extend_from_slice(p);
+        }
+        let mut r = TopicStreamReader::new(10, true);
+        r.push(&b);
+        let got: Vec<_> = std::iter::from_fn(|| r.next_message().unwrap()).collect();
+        assert_eq!(r.topic(), None);
+        assert_eq!(
+            got,
+            [
+                msg(3, Some(ClientId(7)), b"ab"),
+                msg(900, Some(ClientId(7)), b""),
+                msg(3, Some(ClientId(7)), b"c")
+            ]
+        );
+        // Alias 0 inside a shared stream is invalid.
         let mut r = TopicStreamReader::new(10, false);
-        r.push(&[0]);
+        r.push(&[0, 1, 0]);
         assert!(r.next_message().is_err());
     }
 
