@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use pubsub_net::{Data, Outbox};
@@ -146,7 +147,16 @@ pub(crate) struct Shared {
     pub(crate) session: Mutex<ClientSession>,
     pub(crate) pending: Mutex<Pending>,
     pub(crate) max_payload_len: usize,
+    /// Messages that arrived before their topic's discovery (control and data travel on
+    /// separate streams), released right after it.
+    pub(crate) early: Mutex<HashMap<TopicAlias, Vec<(Instant, Message)>>>,
 }
+
+/// How long a message for an undiscovered topic is held; older ones are stale (e.g. sent
+/// just before the topic was lost).
+const EARLY_TTL: Duration = Duration::from_secs(1);
+/// Held messages per topic, and topics with held messages.
+const EARLY_MAX: usize = 256;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Critical sections never leave the data half-updated.
@@ -265,6 +275,7 @@ impl Client {
             session: Mutex::new(session),
             pending: Mutex::new(HashMap::new()),
             max_payload_len: config.max_payload_len,
+            early: Mutex::new(HashMap::new()),
         });
         let (tx, events) = mpsc::channel(config.event_capacity.max(1));
         let client = Self {
@@ -670,7 +681,7 @@ pub(crate) async fn handle_control(
         let Ok(msg) = ServerMessage::decode(body) else {
             return Err(protocol(shared));
         };
-        let event = {
+        let reply = {
             let mut session = lock(&shared.session);
             match session.handle(msg) {
                 Ok(Event::TopicDiscovered { topic }) => {
@@ -723,10 +734,24 @@ pub(crate) async fn handle_control(
                 }
             }
         };
-        if let Some(e) = event
+        let discovered = match &reply {
+            Some(ClientEvent::TopicDiscovered { topic, .. }) => Some(*topic),
+            _ => None,
+        };
+        if let Some(e) = reply
             && tx.send(e).await.is_err()
         {
             return Err(Stop);
+        }
+        // Messages that outran the discovery follow it.
+        let held = discovered.and_then(|t| lock(&shared.early).remove(&t));
+        for (at, msg) in held.unwrap_or_default() {
+            if at.elapsed() < EARLY_TTL
+                && let Some(e) = event(shared, msg)
+                && tx.send(e).await.is_err()
+            {
+                return Err(Stop);
+            }
         }
     }
 }
@@ -775,26 +800,53 @@ pub(crate) fn deliver_datagram(
     }
 }
 
-/// A received topic message as an event: object updates are unpacked. `None` (dropped) for a
-/// malformed object update.
-// shortcut: an update that outruns its root's discovery (control and data travel separately)
-// is delivered as a plain message; buffer it per root if that shows up beyond packet loss.
+/// A received topic message as an event: object updates are unpacked. `None` if it is held
+/// until a topic it names is discovered (its own, or an object field's), or dropped (a
+/// malformed object update).
 pub(crate) fn event(shared: &Shared, msg: Message) -> Option<ClientEvent> {
-    let object = lock(&shared.session)
-        .topic(msg.topic)
-        .is_some_and(|t| t.object);
-    if !object {
-        return Some(ClientEvent::Message(msg));
+    let (missing, fields) = {
+        let session = lock(&shared.session);
+        match session.topic(msg.topic) {
+            None => (Some(msg.topic), None),
+            Some(t) if !t.object => return Some(ClientEvent::Message(msg)),
+            Some(_) => {
+                let Ok(fields) = read_batch(msg.payload.clone()).collect::<Result<Vec<_>, _>>()
+                else {
+                    debug!("malformed object update dropped");
+                    return None;
+                };
+                let missing = fields
+                    .iter()
+                    .map(|(f, _)| *f)
+                    .find(|f| session.topic(*f).is_none());
+                (missing, Some(fields))
+            }
+        }
+    };
+    if let Some(alias) = missing {
+        hold(shared, alias, msg);
+        return None;
     }
-    if let Ok(fields) = read_batch(msg.payload).collect::<Result<Vec<_>, _>>() {
-        Some(ClientEvent::Object {
-            object: msg.topic,
-            publisher: msg.publisher,
-            fields,
-        })
-    } else {
-        debug!("malformed object update dropped");
-        None
+    fields.map(|fields| ClientEvent::Object {
+        object: msg.topic,
+        publisher: msg.publisher,
+        fields,
+    })
+}
+
+/// Holds `msg` until `alias` is discovered (or [`EARLY_TTL`] passes).
+fn hold(shared: &Shared, alias: TopicAlias, msg: Message) {
+    let now = Instant::now();
+    let mut early = lock(&shared.early);
+    if early.len() >= EARLY_MAX {
+        early.retain(|_, v| v.last().is_some_and(|(at, _)| at.elapsed() < EARLY_TTL));
+    }
+    if early.len() < EARLY_MAX {
+        let held = early.entry(alias).or_default();
+        held.retain(|(at, _)| now.duration_since(*at) < EARLY_TTL);
+        if held.len() < EARLY_MAX {
+            held.push((now, msg));
+        }
     }
 }
 
