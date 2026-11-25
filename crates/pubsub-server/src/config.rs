@@ -29,7 +29,9 @@ pub struct Config {
     pub server_max_outbox_bytes: usize,
     /// Max concurrent connections. Extra connection attempts are refused.
     pub max_connections: usize,
-    /// Max reliable topic streams a player may have open at once.
+    /// Max reliable topic streams a player may have open at once (one per topic it publishes
+    /// reliably). quinn keeps a slot for every stream the peer may open, used or not (about
+    /// 64 B each), so this is also a memory cost per player connection.
     pub max_uni_streams: u32,
     /// Max reliable topic streams a dedicated server may have open at once. Servers publish to
     /// one stream per reliable topic, often one per player (e.g. per-player state).
@@ -122,7 +124,7 @@ impl Default for Config {
             max_outbox_bytes: 1 << 20,
             server_max_outbox_bytes: 16 << 20,
             max_connections: 15_000,
-            max_uni_streams: 1024,
+            max_uni_streams: 64,
             server_max_uni_streams: 1 << 16,
             idle_timeout_ms: 10_000,
             socket_buffer_bytes: 8 << 20,

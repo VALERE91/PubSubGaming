@@ -77,8 +77,12 @@ pub struct ClientConfig {
     /// Events buffered before the library stops reading (streams wait, datagrams drop).
     pub event_capacity: usize,
     /// Reliable topic streams the broker may open toward us at once (one per subscribed
-    /// reliable topic). Defaults to 1024 for players, 65536 for dedicated servers, which often
+    /// reliable topic). Defaults to 256 for players, 65536 for dedicated servers, which often
     /// subscribe to one topic per player (e.g. `input/#`).
+    ///
+    /// quinn keeps a slot for every stream the peer may open, used or not (about 64 B each),
+    /// so this is also a memory cost per connection. A player subscribed to more reliable
+    /// topics than this at once delays further topics until one ends: raise it for such games.
     pub max_uni_streams: u32,
     /// Keepalive interval; must be well below the idle timeout.
     pub keep_alive: Duration,
@@ -108,7 +112,7 @@ impl ClientConfig {
             max_uni_streams: if role == Role::DedicatedServer {
                 1 << 16
             } else {
-                1024
+                256
             },
             keep_alive: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(10),

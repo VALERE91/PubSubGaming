@@ -14,7 +14,6 @@ use pubsub_proto::{
     PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage, ServerSession,
     TopicAlias, TopicStreamReader, read_datagram,
 };
-use tokio::io::AsyncReadExt;
 use tracing::{Instrument, debug, info};
 
 use crate::metrics::Metrics;
@@ -25,7 +24,6 @@ use crate::server::State;
 use crate::shard::ShardCmd;
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_CHUNK: usize = 16 * 1024;
 
 /// Why a connection ends early.
 #[derive(Debug)]
@@ -180,12 +178,15 @@ pub(crate) fn register(
     peer
 }
 
-/// Reads more bytes into `buf`. End of stream or a reset means the peer is gone.
+/// Reads the next chunk into `buf`. End of stream or a reset means the peer is gone.
+/// quinn hands out received chunks: no read buffer is reserved per connection.
 async fn read(recv: &mut quinn::RecvStream, buf: &mut bytes::BytesMut) -> Result<(), End> {
-    buf.reserve(READ_CHUNK);
-    match recv.read_buf(buf).await {
-        Ok(0) | Err(_) => Err(End::Gone),
-        Ok(_) => Ok(()),
+    match recv.read_chunk(usize::MAX, true).await {
+        Ok(Some(chunk)) => {
+            buf.extend_from_slice(&chunk.bytes);
+            Ok(())
+        }
+        Ok(None) | Err(_) => Err(End::Gone),
     }
 }
 

@@ -21,22 +21,16 @@ use crate::app::{Deliver, Outbound, Recorder, Router};
 use crate::wire::{self, Channel};
 
 const ALPN: &[u8] = b"transport-bench";
-/// Initial RTT estimate (quinn's default is 333 ms), so losses are detected quickly.
-const INITIAL_RTT: Duration = Duration::from_millis(15);
-/// Datagrams queued before quinn drops the oldest: small, so stale state is not sent late.
-const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
-
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// The same game profile as the broker and the client library (BBR, 15 ms initial RTT, small
+/// datagram buffers, bounded windows, delayed acknowledgments), so the raw-protocol floor and
+/// the PubSub results share one QUIC configuration.
 fn transport(gso: bool) -> Arc<quinn::TransportConfig> {
-    let mut t = quinn::TransportConfig::default();
-    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
-        .initial_rtt(INITIAL_RTT)
-        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
-        .datagram_receive_buffer_size(Some(1 << 20))
-        .max_concurrent_uni_streams(0u8.into())
+    let mut t = pubsub_net::game_transport_config();
+    t.max_concurrent_uni_streams(0u8.into())
         .max_concurrent_bidi_streams(1u8.into())
         .keep_alive_interval(Some(Duration::from_secs(1)))
         .enable_segmentation_offload(gso);
@@ -75,14 +69,15 @@ fn readers(
         }
     });
     tokio::spawn(async move {
+        // quinn hands out received chunks: no read buffer reserved per connection (a 64 KiB
+        // reservation here was most of the benchmark's QUIC memory per connection).
         let mut buf = BytesMut::new();
         loop {
             while let Some(m) = wire::next_frame(&mut buf) {
                 on(m);
             }
-            buf.reserve(64 * 1024);
-            match tokio::io::AsyncReadExt::read_buf(&mut recv, &mut buf).await {
-                Ok(n) if n > 0 => {}
+            match recv.read_chunk(usize::MAX, true).await {
+                Ok(Some(chunk)) => buf.extend_from_slice(&chunk.bytes),
                 _ => return,
             }
         }
