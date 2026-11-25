@@ -16,6 +16,10 @@ const T: Duration = Duration::from_secs(5);
 const TOKEN: &[u8] = b"secret";
 
 fn broker() -> (SocketAddr, CertificateDer<'static>) {
+    broker_with(|_| {})
+}
+
+fn broker_with(tweak: impl FnOnce(&mut Config)) -> (SocketAddr, CertificateDer<'static>) {
     let mut config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         server_tokens: vec!["secret".into()],
@@ -23,6 +27,7 @@ fn broker() -> (SocketAddr, CertificateDer<'static>) {
     };
     config.tls.dev = true;
     config.relevancy.tick_hz = 100;
+    tweak(&mut config);
     let server = Server::bind(config).unwrap();
     let out = (server.local_addr().unwrap(), server.certificate().clone());
     tokio::spawn(async move { server.run().await });
@@ -522,4 +527,132 @@ async fn children_attach_to_a_root_placed_later() {
         .await
         .unwrap();
     expect(&mut player, false, &[root, hp], &[]).await;
+}
+
+async fn object_update(c: &mut Client) -> Vec<(TopicAlias, bytes::Bytes)> {
+    match until(c, |e| matches!(e, ClientEvent::Object { .. })).await {
+        ClientEvent::Object { fields, .. } => fields,
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn objects_are_atomic_per_level_of_detail() {
+    objects_case(broker()).await;
+}
+
+#[tokio::test]
+async fn objects_over_a_shared_stream() {
+    objects_case(broker_with(|c| {
+        c.isolation = pubsub_server::Isolation::Connection;
+    }))
+    .await;
+}
+
+async fn objects_case(b: (SocketAddr, CertificateDer<'static>)) {
+    use pubsub_client::{ObjectField, ObjectType};
+    let server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut player = Client::connect(config(&b, Role::Player)).await.unwrap();
+    let field = |n: &str, reliability, level| ObjectField {
+        name: n.into(),
+        reliability,
+        level,
+    };
+    let ty = ObjectType::new(
+        name("Player"),
+        vec![30.0, 12.0],
+        vec![
+            field("Spawn", Reliability::Reliable, 0),
+            field("T", Reliability::Unreliable, 0),
+            field("Life", Reliability::Reliable, 1),
+        ],
+    )
+    .unwrap();
+    let id = server.register_object_type(ty.clone()).await.unwrap();
+    assert_eq!(server.register_object_type(ty).await.unwrap(), id);
+    let (obj, f) = server
+        .create_object(id, name("P1"), pos(0.0))
+        .await
+        .unwrap();
+    let (spawn, t, life) = (f[0], f[1], f[2]);
+    assert_eq!(server.topic(life).unwrap().name.as_str(), "P1/Life");
+    // Same name again, or a plain topic over the root, is refused.
+    assert!(
+        server
+            .create_object(id, name("P1"), pos(0.0))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .create_topic(name("P1"), Reliability::Reliable, None)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        server.publish_object(obj, &[(TopicAlias(999), b"x")]),
+        Err(PublishError::NotAField(_))
+    ));
+    assert!(matches!(
+        server.publish_object(obj, &[(t, &[0; 2000])]),
+        Err(PublishError::PayloadTooLarge { .. })
+    ));
+    server
+        .publish_object(obj, &[(spawn, b"hello"), (life, b"100")])
+        .unwrap();
+
+    // 20 m away: level 0 only. The snapshot holds Spawn, not Life.
+    server.set_client_position(player.id(), pos(20.0)).unwrap();
+    until(
+        &mut player,
+        |e| matches!(e, ClientEvent::TopicDiscovered { topic, object: true, .. } if *topic == obj),
+    )
+    .await;
+    assert_eq!(object_update(&mut player).await, [(spawn, "hello".into())]);
+    // An update across levels is cut to what the player sees, still one event.
+    server
+        .publish_object(obj, &[(spawn, b"again"), (life, b"90")])
+        .unwrap();
+    assert_eq!(object_update(&mut player).await, [(spawn, "again".into())]);
+    server.publish_object(obj, &[(t, b"pos")]).unwrap();
+    assert_eq!(object_update(&mut player).await, [(t, "pos".into())]);
+
+    // 5 m away: level 1 appears, as a snapshot of its retained fields.
+    server.set_client_position(player.id(), pos(5.0)).unwrap();
+    assert_eq!(object_update(&mut player).await, [(life, "90".into())]);
+    // Now whole updates arrive whole.
+    server
+        .publish_object(obj, &[(spawn, b"s"), (life, b"80")])
+        .unwrap();
+    assert_eq!(
+        object_update(&mut player).await,
+        [(spawn, "s".into()), (life, "80".into())]
+    );
+
+    // Deleting the object deletes its fields.
+    assert!(
+        server
+            .call(Request::DeleteTopic { topic: life })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        server
+            .call(Request::DeleteTopic { topic: obj })
+            .await
+            .unwrap(),
+        Reply::Ok
+    );
+    let mut lost = Vec::new();
+    while lost.len() < 4 {
+        if let ClientEvent::TopicLost { topic } = next(&mut player).await {
+            lost.push(topic);
+        }
+    }
+    lost.sort();
+    let mut want = vec![obj, spawn, t, life];
+    want.sort();
+    assert_eq!(lost, want);
 }

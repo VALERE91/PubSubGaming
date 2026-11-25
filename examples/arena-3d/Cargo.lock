@@ -2900,8 +2900,6 @@ dependencies = [
 [[package]]
 name = "game-networking-sockets-sys"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b9d11200371f3b60115e9b4a9078cb649b4c9fbc46fa8fa356f725974b28172"
 dependencies = [
  "bindgen",
  "cmake",

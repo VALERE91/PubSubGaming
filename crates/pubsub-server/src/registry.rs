@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use pubsub_proto::{ClientId, Placement, Reliability, TopicAlias, TopicFilter, TopicName};
+use pubsub_proto::{
+    ClientId, ObjectType, ObjectTypeId, Placement, Reliability, TopicAlias, TopicFilter, TopicName,
+};
 
 /// Immutable topic attributes.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +17,18 @@ pub(crate) struct TopicMeta {
     pub(crate) world: bool,
     /// Own relevancy radius around an inherited position (level of detail).
     pub(crate) radius: Option<f32>,
+    /// Object root: its type and field topics. Field topics have `None` here.
+    pub(crate) object: Option<(ObjectTypeId, Vec<TopicAlias>)>,
+    /// Field topic of this object root.
+    pub(crate) field_of: Option<TopicAlias>,
+}
+
+/// Why [`Registry::create_object`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectError {
+    UnknownType,
+    /// The name, or a topic under it, already exists.
+    NameTaken,
 }
 
 /// Result of [`Registry::create`].
@@ -35,6 +49,7 @@ pub(crate) struct Registry {
     topics: HashMap<TopicAlias, TopicMeta>,
     last_alias: u32,
     filters: HashMap<ClientId, Vec<TopicFilter>>,
+    types: Vec<ObjectType>,
 }
 
 /// MQTT matching: `+` matches one level, a trailing `#` matches zero or more levels.
@@ -58,6 +73,7 @@ impl Registry {
             topics: HashMap::new(),
             last_alias: TopicAlias::POSITIONS.0,
             filters: HashMap::new(),
+            types: Vec::new(),
         }
     }
 
@@ -77,7 +93,9 @@ impl Registry {
         if let Some(&alias) = self.names.get(name.as_str()) {
             let meta = &self.topics[&alias];
             let same_radius = meta.radius.map(f32::to_bits) == radius.map(f32::to_bits);
-            return if meta.reliability == reliability && meta.world == world && same_radius {
+            let plain = meta.object.is_none();
+            return if plain && meta.reliability == reliability && meta.world == world && same_radius
+            {
                 Created::Existing(alias)
             } else {
                 Created::Mismatch
@@ -92,9 +110,86 @@ impl Registry {
                 reliability,
                 world,
                 radius,
+                object: None,
+                field_of: None,
             },
         );
         Created::New(alias)
+    }
+
+    /// Registers an object type, or returns the id of the identical one already registered.
+    /// `None` if a different type has the same name.
+    pub(crate) fn register_type(&mut self, t: ObjectType) -> Option<ObjectTypeId> {
+        let id = |i: usize| ObjectTypeId(u32::try_from(i + 1).unwrap_or(u32::MAX));
+        if let Some(i) = self.types.iter().position(|u| u.name() == t.name()) {
+            return (self.types[i] == t).then(|| id(i));
+        }
+        self.types.push(t);
+        Some(id(self.types.len() - 1))
+    }
+
+    pub(crate) fn object_type(&self, id: ObjectTypeId) -> Option<&ObjectType> {
+        self.types.get(usize::try_from(id.0).ok()?.checked_sub(1)?)
+    }
+
+    /// Creates an object's root and field topics. Field aliases fall in the root's shard
+    /// (`alias % shards`), so one shard sees every subscriber of the object.
+    pub(crate) fn create_object(
+        &mut self,
+        ty: ObjectTypeId,
+        name: &TopicName,
+        shards: usize,
+    ) -> Result<(TopicAlias, Vec<TopicAlias>), ObjectError> {
+        let t = self
+            .object_type(ty)
+            .ok_or(ObjectError::UnknownType)?
+            .clone();
+        let fields: Vec<TopicName> = t
+            .fields()
+            .iter()
+            .map(|f| TopicName::new(format!("{name}/{}", f.name)))
+            .collect::<Result<_, _>>()
+            .map_err(|_| ObjectError::NameTaken)?;
+        if self.names.contains_key(name.as_str()) || !self.descendants(name.as_str()).is_empty() {
+            return Err(ObjectError::NameTaken);
+        }
+        let root = self.next_alias();
+        let shards = u32::try_from(shards.max(1)).unwrap_or(u32::MAX);
+        let mut aliases = Vec::with_capacity(fields.len());
+        for (f, fname) in t.fields().iter().zip(fields) {
+            let alias = loop {
+                let a = self.next_alias();
+                if a.0 % shards == root.0 % shards {
+                    break a;
+                }
+            };
+            self.names.insert(fname.as_str().to_owned(), alias);
+            self.topics.insert(
+                alias,
+                TopicMeta {
+                    name: fname,
+                    reliability: f.reliability,
+                    world: false,
+                    radius: (f.level > 0).then(|| t.levels()[usize::from(f.level)]),
+                    object: None,
+                    field_of: Some(root),
+                },
+            );
+            aliases.push(alias);
+        }
+        self.names.insert(name.as_str().to_owned(), root);
+        self.topics.insert(
+            root,
+            TopicMeta {
+                name: name.clone(),
+                reliability: Reliability::Reliable,
+                world: true,
+                radius: None,
+                object: Some((ty, aliases.clone())),
+                field_of: None,
+            },
+        );
+        Ok((root, aliases))
     }
 
     /// The nearest placed topic strictly above `name` (`a/b/c` looks at `a/b`, then `a`).
@@ -269,6 +364,53 @@ mod tests {
                 Placement::Radius(31.0)
             ),
             Created::Mismatch
+        );
+    }
+
+    #[test]
+    fn objects_keep_their_fields_in_the_root_shard() {
+        use pubsub_proto::{ObjectField, ObjectType};
+        let mut r = Registry::new();
+        let field = |name: &str, level| ObjectField {
+            name: name.into(),
+            reliability: Reliability::Reliable,
+            level,
+        };
+        let t = ObjectType::new(
+            n("Player"),
+            vec![30.0, 12.0],
+            vec![field("T", 0), field("Life", 1)],
+        )
+        .unwrap();
+        let id = r.register_type(t.clone()).unwrap();
+        assert_eq!(r.register_type(t), Some(id));
+        let other = ObjectType::new(n("Player"), vec![30.0], vec![field("T", 0)]).unwrap();
+        assert_eq!(r.register_type(other), None);
+        assert_eq!(
+            r.create_object(ObjectTypeId(9), &n("P1"), 4),
+            Err(ObjectError::UnknownType)
+        );
+        let (root, fields) = r.create_object(id, &n("P1"), 4).unwrap();
+        assert_eq!(fields.len(), 2);
+        assert!(fields.iter().all(|f| f.0 % 4 == root.0 % 4));
+        assert_eq!(r.get(fields[1]).unwrap().radius, Some(12.0));
+        assert_eq!(r.get(fields[0]).unwrap().radius, None);
+        assert_eq!(r.placed_ancestor("P1/Life"), Some(root));
+        assert_eq!(
+            r.create_object(id, &n("P1"), 4),
+            Err(ObjectError::NameTaken)
+        );
+        // A plain CreateTopic never adopts an object's root.
+        assert_eq!(
+            r.create(&n("P1"), Reliability::Reliable, world()),
+            Created::Mismatch
+        );
+        let Created::New(_) = r.create(&n("P2/x"), Reliability::Reliable, Placement::None) else {
+            panic!()
+        };
+        assert_eq!(
+            r.create_object(id, &n("P2"), 4),
+            Err(ObjectError::NameTaken)
         );
     }
 

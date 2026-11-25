@@ -2,6 +2,7 @@
 # Starts a broker, the arena server, BOTS headless bots and one windowed player.
 # Usage: ./run.sh [BOTS=40] [quic|gns]. Ctrl-C stops everything.
 # HEADLESS=1 skips the window (bots only, e.g. to watch the logs or measure).
+# OBJECTS=1 replicates each player as one pubsub object (atomic updates).
 set -euo pipefail
 cd "$(dirname "$0")"
 BOTS="${1:-40}"
@@ -26,7 +27,9 @@ cargo build --release $FEATURES
 while [ ! -s "$DIR/cert.der" ]; do sleep 0.1; done
 
 # The game server always uses QUIC: the transport under study is the players'.
-./target/release/arena-server --cert "$DIR/cert.der" --token "$TOKEN" &
+SERVER_ARGS=()
+[ -n "${OBJECTS:-}" ] && SERVER_ARGS=(--objects)
+./target/release/arena-server --cert "$DIR/cert.der" --token "$TOKEN" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} &
 sleep 1 # let the server subscribe before players join
 ./target/release/arena-bots "${ARGS[@]}" --bots "$BOTS" --duration 100000 --warmup 0 &
 if [ -z "${HEADLESS:-}" ]; then
