@@ -656,3 +656,65 @@ async fn objects_case(b: (SocketAddr, CertificateDer<'static>)) {
     want.sort();
     assert_eq!(lost, want);
 }
+
+/// A player that allows fewer concurrent streams than it has reliable topics must still get
+/// everything: the broker spills the topics it cannot open a stream for onto one shared
+/// stream instead of waiting for credit (which stalled datagrams and every other topic).
+#[tokio::test]
+async fn topics_beyond_the_stream_limit_still_flow() {
+    const TOPICS: usize = 10;
+    const ROUNDS: u8 = 5;
+    let b = broker();
+    let server = Client::connect(config(&b, Role::DedicatedServer))
+        .await
+        .unwrap();
+    let mut cfg = config(&b, Role::Player);
+    cfg.max_uni_streams = 4;
+    let mut player = Client::connect(cfg).await.unwrap();
+    let mut topics = Vec::new();
+    for i in 0..TOPICS {
+        let t = server
+            .create_topic(name(&format!("r{i}")), Reliability::Reliable, None)
+            .await
+            .unwrap();
+        topics.push(t);
+    }
+    let state = server
+        .create_topic(name("state"), Reliability::Unreliable, None)
+        .await
+        .unwrap();
+    for &topic in topics.iter().chain([&state]) {
+        let req = Request::SubscribeClient {
+            client: player.id(),
+            topic,
+        };
+        assert_eq!(server.call(req).await.unwrap(), Reply::Ok);
+        discovered(&mut player, topic).await;
+    }
+    for round in 0..ROUNDS {
+        for &t in &topics {
+            server.publish(t, vec![round]).unwrap();
+        }
+        server.publish(state, vec![round]).unwrap();
+    }
+    let mut next_round = std::collections::HashMap::new();
+    let (mut reliable, mut datagrams) = (0, 0);
+    while reliable < TOPICS * usize::from(ROUNDS) {
+        let m = message(&mut player).await;
+        if m.topic == state {
+            datagrams += 1;
+            continue;
+        }
+        let want = next_round.entry(m.topic).or_insert(0u8);
+        assert_eq!(m.payload[0], *want, "topic {:?} out of order", m.topic);
+        *want += 1;
+        reliable += 1;
+    }
+    assert!(next_round.values().all(|&n| n == ROUNDS));
+    // Datagrams may be dropped on purpose, but not all of them: they were never stalled.
+    while datagrams == 0 {
+        if message(&mut player).await.topic == state {
+            datagrams += 1;
+        }
+    }
+}
