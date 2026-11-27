@@ -43,6 +43,7 @@ fn broker(tweak: impl FnOnce(&mut Config)) -> Broker {
             listen: free_port(),
             insecure: true,
             poll_us: 200,
+            topic_lanes: 8,
         }),
         ..Config::default()
     };
@@ -242,4 +243,59 @@ async fn slow_gns_consumer_is_kicked_with_its_reason() {
         ),
         "{end:?}"
     );
+}
+
+/// Reliable topics spread over many GNS lanes (lanes >= 8 need the vendored GNS fix), and the
+/// per-connection setting (one shared QUIC stream, one GNS lane): every topic arrives
+/// complete and in order on both transports.
+#[tokio::test]
+async fn isolation_settings_deliver_every_topic_in_order() {
+    for isolation in [
+        pubsub_server::Isolation::Topic,
+        pubsub_server::Isolation::Connection,
+    ] {
+        let b = broker(|c| {
+            c.isolation = isolation;
+            if let Some(g) = &mut c.gns {
+                g.topic_lanes = 32;
+            }
+        });
+        let server = Client::connect(config(&b, Role::DedicatedServer, Transport::Quic))
+            .await
+            .unwrap();
+        let mut players = [
+            Client::connect(config(&b, Role::Player, Transport::Quic))
+                .await
+                .unwrap(),
+            Client::connect(config(&b, Role::Player, Transport::Gns))
+                .await
+                .unwrap(),
+        ];
+        let mut topics = Vec::new();
+        for i in 0..40 {
+            let name = TopicName::new(format!("t{i}")).unwrap();
+            let t = server
+                .create_topic(name, Reliability::Reliable, None)
+                .await
+                .unwrap();
+            for p in &mut players {
+                subscribe(&server, p, t).await;
+            }
+            topics.push(t);
+        }
+        for round in 0..3u8 {
+            for &t in &topics {
+                server.publish(t, vec![round]).unwrap();
+            }
+        }
+        for p in &mut players {
+            let mut next = std::collections::HashMap::new();
+            for _ in 0..topics.len() * 3 {
+                let m = message(p).await;
+                let want = next.entry(m.topic).or_insert(0u8);
+                assert_eq!(m.payload[..], [*want], "{isolation:?} topic {:?}", m.topic);
+                *want += 1;
+            }
+        }
+    }
 }

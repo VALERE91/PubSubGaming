@@ -41,7 +41,8 @@ pub struct Resources {
     pub rss_mean_kib: u64,
     /// Largest resident memory sample.
     pub rss_max_kib: u64,
-    /// Peak resident memory of the process so far (`VmHWM`; current RSS from `ps` elsewhere).
+    /// Peak resident memory of the process so far (`VmHWM`; current RSS from `ps` elsewhere;
+    /// 0 on Windows).
     pub rss_peak_kib: u64,
     /// Interface counters over the window, when one was named (Linux only).
     pub iface: Option<IfaceCounters>,
@@ -330,6 +331,9 @@ mod tests {
         std::hint::black_box(x);
         let r = sampler.finish();
         assert!(r.user_s + r.system_s >= 0.0);
-        assert!(r.rss_peak_kib > 0);
+        // Memory comes from /proc or `ps`; Windows has neither and reports 0.
+        if cfg!(unix) {
+            assert!(r.rss_peak_kib > 0);
+        }
     }
 }

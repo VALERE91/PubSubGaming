@@ -5,19 +5,26 @@
 //! states, and moves each player's root topic and client position in the broker. One
 //! placement update per player moves its whole subtree.
 //!
-//! Usage: `arena-server --token secret [--transport quic|gns] [--broker addr] [--cert cert.der]`
+//! With `--objects`, each player is one pubsub object ([`arena_3d::player_type`]) and every
+//! update goes out as an atomic object update.
+//!
+//! Load-test options: `--view <m>` (player relevancy radius, default 30: how many
+//! neighbours each player sees; Life stays at 40 % of it), `--tick-hz <hz>` (default 30).
+//!
+//! Usage: `arena-server --token secret [--objects] [--view m] [--tick-hz hz]
+//! [--transport quic|gns] [--broker addr] [--cert cert.der]`
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use arena_3d::{
     COOLDOWN, DAMAGE, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, Spawn, State, TICK_HZ,
-    TopicKind, Vec2, arena, client_config, forward, placement, position, ray, ray_hits,
-    spawn_point, step,
+    TopicKind, Vec2, arena, client_config, forward, placement_r, position, ray, ray_hits,
+    spawn_point, step_dt,
 };
 use pubsub_client::{
-    ClientEvent, ClientId, Placement, Reliability, Reply, Request, RequestId, Role, SyncClient,
-    TopicAlias, TopicFilter, TopicName,
+    ClientEvent, ClientId, ObjectTypeId, Placement, Reliability, Reply, Request, RequestId, Role,
+    SyncClient, TopicAlias, TopicFilter, TopicName,
 };
 
 /// Inputs queued beyond this are dropped (oldest first) to bound input latency.
@@ -29,9 +36,15 @@ const STATE: usize = 1;
 const LIFE: usize = 2;
 const SHOT: usize = 3;
 const INPUT: usize = 4;
+/// The spawn's topic: the root itself, or the `Spawn` field in objects mode.
+const SPAWN: usize = 5;
+/// Pending-reply marker for a `CreateObject`.
+const OBJECT: usize = usize::MAX;
+
+type Topics = [Option<TopicAlias>; 6];
 
 struct Player {
-    topics: [Option<TopicAlias>; 5],
+    topics: Topics,
     /// All topics exist and the player is in the game.
     ready: bool,
     pos: Vec2,
@@ -56,6 +69,31 @@ struct Server {
     /// Input topic -> its player.
     inputs: HashMap<TopicAlias, ClientId>,
     feed: TopicAlias,
+    /// Objects mode: the player object type.
+    object_type: Option<ObjectTypeId>,
+    /// Player relevancy radius.
+    view: f32,
+    /// Seconds per tick.
+    dt: f32,
+}
+
+/// Publishes values to some of a player's topics: one atomic object update in objects mode
+/// (the broker splits it per channel), one message per topic otherwise.
+fn send(net: &SyncClient, objects: bool, topics: &Topics, values: &[(usize, &[u8])]) {
+    if objects {
+        let Some(root) = topics[ROOT] else { return };
+        let fields: Vec<_> = values
+            .iter()
+            .filter_map(|&(slot, v)| Some((topics[slot]?, v)))
+            .collect();
+        let _ = net.publish_object(root, &fields);
+    } else {
+        for &(slot, v) in values {
+            if let Some(t) = topics[slot] {
+                let _ = net.publish(t, v.to_vec());
+            }
+        }
+    }
 }
 
 fn main() {
@@ -72,6 +110,12 @@ fn main() {
             Placement::None,
         )
         .expect("create the feed");
+    let view: f32 = arena_3d::arg_or("--view", arena_3d::RADIUS);
+    let tick_hz: f64 = arena_3d::arg_or("--tick-hz", TICK_HZ);
+    let object_type = arena_3d::flag("--objects").then(|| {
+        net.register_object_type(arena_3d::player_type(view))
+            .expect("register the player object type")
+    });
     let mut s = Server {
         net,
         map: arena(),
@@ -81,9 +125,21 @@ fn main() {
         pending: HashMap::new(),
         inputs: HashMap::new(),
         feed,
+        object_type,
+        view,
+        #[allow(clippy::cast_possible_truncation)]
+        dt: (1.0 / tick_hz) as f32,
     };
-    println!("arena server up, {} obstacles", s.map.len());
-    let period = Duration::from_secs_f64(1.0 / TICK_HZ);
+    println!(
+        "arena server up, {} obstacles, view {view} m, {tick_hz} Hz{}",
+        s.map.len(),
+        if object_type.is_some() {
+            ", players as objects"
+        } else {
+            ""
+        }
+    );
+    let period = Duration::from_secs_f64(1.0 / tick_hz);
     let mut deadline = Instant::now();
     let mut events = Vec::new();
     let mut report = Instant::now();
@@ -126,7 +182,10 @@ impl Server {
                 };
                 match result {
                     Ok(Reply::TopicCreated(t)) => self.created(client, slot, t),
-                    Ok(Reply::Ok) => {}
+                    Ok(Reply::ObjectCreated { object, fields }) => {
+                        self.object_created(client, object, &fields);
+                    }
+                    Ok(_) => {}
                     Err((code, reason)) => eprintln!("player {}: {code:?} {reason}", client.0),
                 }
             }
@@ -153,7 +212,7 @@ impl Server {
             (
                 TopicKind::Root(client),
                 Reliability::Reliable,
-                Placement::World(placement(pos)),
+                Placement::World(placement_r(pos, self.view)),
             ),
             (
                 TopicKind::State(client),
@@ -163,7 +222,7 @@ impl Server {
             (
                 TopicKind::Life(client),
                 Reliability::Reliable,
-                Placement::Radius(arena_3d::LIFE_RADIUS),
+                Placement::Radius(self.view * arena_3d::LIFE_RADIUS / arena_3d::RADIUS),
             ),
             (
                 TopicKind::Shot(client),
@@ -177,7 +236,20 @@ impl Server {
             ),
         ];
         // Pipelined: replies arrive as events, the tick loop never waits on the network.
+        if let Some(object_type) = self.object_type {
+            let request = Request::CreateObject {
+                object_type,
+                name: TopicName::new(TopicKind::Root(client).name()).expect("valid name"),
+                position: position(pos),
+            };
+            if let Ok(id) = self.net.send_request(request) {
+                self.pending.insert(id, (client, OBJECT));
+            }
+        }
         for (slot, (kind, reliability, placement)) in topics.into_iter().enumerate() {
+            if self.object_type.is_some() && slot != INPUT {
+                continue;
+            }
             let request = Request::CreateTopic {
                 name: TopicName::new(kind.name()).expect("valid name"),
                 reliability,
@@ -191,7 +263,7 @@ impl Server {
         self.players.insert(
             client,
             Player {
-                topics: [None; 5],
+                topics: [None; 6],
                 ready: false,
                 pos,
                 yaw: self.rng.range(0.0, std::f32::consts::TAU),
@@ -217,15 +289,12 @@ impl Server {
         p.topics[slot] = Some(topic);
         match slot {
             ROOT => {
-                let spawn = Spawn {
-                    #[allow(clippy::cast_possible_truncation)]
-                    hue: (client.0 * 67 % 360) as u16,
-                    name: format!("P{}", client.0),
-                };
-                let _ = self.net.publish(topic, spawn.encode());
+                p.topics[SPAWN] = Some(topic);
+                let spawn = spawn_of(client);
+                send(&self.net, false, &p.topics, &[(SPAWN, &spawn.encode())]);
             }
             LIFE => {
-                let _ = self.net.publish(topic, p.life.encode());
+                send(&self.net, false, &p.topics, &[(LIFE, &p.life.encode())]);
             }
             INPUT => {
                 self.inputs.insert(topic, client);
@@ -242,12 +311,44 @@ impl Server {
         p.ready = p.topics.iter().all(Option::is_some);
     }
 
+    /// Objects mode: the player's object exists. Spawn and health go out as one update.
+    fn object_created(&mut self, client: ClientId, object: TopicAlias, fields: &[TopicAlias]) {
+        let Some(p) = self.players.get_mut(&client) else {
+            let _ = self
+                .net
+                .send_request(Request::DeleteTopic { topic: object });
+            return;
+        };
+        // Field order of player_type(): Spawn, T, Life, Shot.
+        let &[spawn, state, life, shot] = fields else {
+            eprintln!("player {}: unexpected object fields", client.0);
+            return;
+        };
+        p.topics[ROOT] = Some(object);
+        p.topics[SPAWN] = Some(spawn);
+        p.topics[STATE] = Some(state);
+        p.topics[LIFE] = Some(life);
+        p.topics[SHOT] = Some(shot);
+        let values = [
+            (SPAWN, &spawn_of(client).encode()[..]),
+            (LIFE, &p.life.encode()[..]),
+        ];
+        send(&self.net, true, &p.topics, &values);
+        p.ready = p.topics.iter().all(Option::is_some);
+    }
+
     fn leave(&mut self, client: ClientId) {
         let Some(p) = self.players.remove(&client) else {
             return;
         };
-        // Deleting the root removes the subtree from everyone; children go too.
-        for topic in p.topics.into_iter().flatten() {
+        // Deleting the root removes the subtree from everyone; children go too. An object's
+        // fields go with its root (the broker refuses deleting them alone).
+        let objects = self.object_type.is_some();
+        for (slot, topic) in p.topics.into_iter().enumerate() {
+            let Some(topic) = topic else { continue };
+            if (objects && slot != ROOT && slot != INPUT) || (slot == SPAWN && !objects) {
+                continue;
+            }
             self.inputs.remove(&topic);
             let _ = self.net.send_request(Request::DeleteTopic { topic });
         }
@@ -255,7 +356,7 @@ impl Server {
 
     fn simulate(&mut self) {
         self.tick += 1;
-        let dt = arena_3d::DT;
+        let dt = self.dt;
         let mut shots = Vec::new();
         for (&id, p) in &mut self.players {
             if !p.ready {
@@ -272,7 +373,7 @@ impl Server {
                 continue;
             }
             p.yaw = p.last.yaw;
-            let to = step(&self.map, p.pos, p.last.mv, p.yaw);
+            let to = step_dt(&self.map, p.pos, p.last.mv, p.yaw, dt);
             p.moving = to.distance_squared(p.pos) > 1e-6;
             p.pos = to;
             if p.last.fire && p.cooldown == 0.0 {
@@ -284,8 +385,9 @@ impl Server {
             self.shoot(shooter, from, dir);
         }
         self.respawn();
+        let objects = self.object_type.is_some();
         for p in self.players.values().filter(|p| p.ready) {
-            let (Some(root), Some(state)) = (p.topics[ROOT], p.topics[STATE]) else {
+            let Some(root) = p.topics[ROOT] else {
                 continue;
             };
             let s = State {
@@ -296,8 +398,10 @@ impl Server {
                 moving: p.moving,
                 dead: p.dead_for.is_some(),
             };
-            let _ = self.net.publish(state, s.encode());
-            let _ = self.net.set_topic_placement(root, placement(p.pos));
+            send(&self.net, objects, &p.topics, &[(STATE, &s.encode())]);
+            let _ = self
+                .net
+                .set_topic_placement(root, placement_r(p.pos, self.view));
         }
         for (&id, p) in &self.players {
             let _ = self.net.set_client_position(id, position(p.pos));
@@ -323,9 +427,13 @@ impl Server {
             to: from + dir * dist,
             hit: victim.is_some(),
         };
-        if let Some(t) = self.players[&shooter].topics[SHOT] {
-            let _ = self.net.publish(t, shot.encode());
-        }
+        let objects = self.object_type.is_some();
+        send(
+            &self.net,
+            objects,
+            &self.players[&shooter].topics,
+            &[(SHOT, &shot.encode())],
+        );
         let Some((vid, _)) = victim else { return };
         let v = self.players.get_mut(&vid).expect("victim exists");
         v.life.hp = v.life.hp.saturating_sub(DAMAGE);
@@ -334,16 +442,11 @@ impl Server {
             v.life.deaths += 1;
             v.dead_for = Some(RESPAWN);
         }
-        let vlife = (v.topics[LIFE], v.life);
-        if let (Some(t), life) = vlife {
-            let _ = self.net.publish(t, life.encode());
-        }
+        send(&self.net, objects, &v.topics, &[(LIFE, &v.life.encode())]);
         if killed {
             let s = self.players.get_mut(&shooter).expect("shooter exists");
             s.life.kills += 1;
-            if let Some(t) = s.topics[LIFE] {
-                let _ = self.net.publish(t, s.life.encode());
-            }
+            send(&self.net, objects, &s.topics, &[(LIFE, &s.life.encode())]);
             let kill = Kill {
                 killer: shooter,
                 victim: vid,
@@ -353,15 +456,22 @@ impl Server {
     }
 
     fn respawn(&mut self) {
+        let objects = self.object_type.is_some();
         for p in self.players.values_mut() {
             if p.dead_for.is_some_and(|t| t <= 0.0) {
                 p.dead_for = None;
                 p.pos = spawn_point(&self.map, &mut self.rng);
                 p.life.hp = 100;
-                if let Some(t) = p.topics[LIFE] {
-                    let _ = self.net.publish(t, p.life.encode());
-                }
+                send(&self.net, objects, &p.topics, &[(LIFE, &p.life.encode())]);
             }
         }
+    }
+}
+
+fn spawn_of(client: ClientId) -> Spawn {
+    Spawn {
+        #[allow(clippy::cast_possible_truncation)]
+        hue: (client.0 * 67 % 360) as u16,
+        name: format!("P{}", client.0),
     }
 }

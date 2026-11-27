@@ -6,7 +6,12 @@
 //! Three channels per connection:
 //! - **Control**: one bidirectional stream of [`ClientMessage`] / [`ServerMessage`] frames,
 //!   read with a [`FrameReader`] and interpreted by a [`ServerSession`] / [`ClientSession`].
-//! - **Reliable topics**: one uni stream per (peer, topic), read with a [`TopicStreamReader`].
+//! - **Reliable topics**: one uni stream per (peer, topic), read with a [`TopicStreamReader`];
+//!   or one shared stream carrying every topic (per-connection isolation, see
+//!   [`put_shared_stream_header`]).
+//! - **Objects**: a registered [`ObjectType`] instantiated as topics under a root whose
+//!   messages are batches of field updates ([`read_batch`]), sharing one stream frame or one
+//!   datagram.
 //! - **Unreliable topics**: datagrams packed with a [`DatagramWriter`], read with
 //!   [`read_datagram`]. Alias [`TopicAlias::POSITIONS`] (0) is reserved for
 //!   [`PositionUpdate`]s from dedicated servers (latest wins, see [`LatestWins`]).
@@ -18,6 +23,7 @@ mod control;
 mod datagram;
 mod error;
 mod frame;
+mod object;
 mod positions;
 mod session;
 mod types;
@@ -26,7 +32,14 @@ pub mod varint;
 pub use control::{ClientMessage, ErrorCode, MAX_REASON_LEN, Request, RequestId, ServerMessage};
 pub use datagram::{DatagramReader, DatagramWriter, read_datagram};
 pub use error::{DecodeError, EncodeError, TopicError};
-pub use frame::{FrameReader, TopicStreamReader, put_frame_header, put_stream_header};
+pub use frame::{
+    FrameReader, TopicStreamReader, put_frame_header, put_shared_frame_header,
+    put_shared_stream_header, put_stream_header,
+};
+pub use object::{
+    BatchReader, MAX_FIELDS, MAX_LEVELS, ObjectField, ObjectType, ObjectTypeError, ObjectTypeId,
+    batch_entry_len, put_batch_entry, read_batch,
+};
 pub use positions::{
     Entity, LatestWins, MAX_POSITION_UPDATE_LEN, PositionSeq, PositionUpdate, seq_newer,
 };
@@ -37,7 +50,7 @@ pub use types::{
 };
 
 /// Protocol version carried in the handshake. Peers with a different version are rejected.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// TLS ALPN identifier negotiated by QUIC connections.
 pub const ALPN: &[u8] = b"pubsub/1";

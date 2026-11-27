@@ -10,9 +10,9 @@ use std::num::NonZeroU32;
 use bytes::Bytes;
 
 use crate::{
-    ClientId, ClientMessage, Entity, ErrorCode, PROTOCOL_VERSION, Position, PositionSeq,
-    PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage, TopicAlias, TopicName,
-    WorldPlacement,
+    ClientId, ClientMessage, Entity, ErrorCode, ObjectType, ObjectTypeId, PROTOCOL_VERSION,
+    Position, PositionSeq, PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage,
+    TopicAlias, TopicName, WorldPlacement,
 };
 
 /// A control-stream error. If [`fatal`](Self::fatal), close the connection with `code`.
@@ -202,6 +202,8 @@ pub struct TopicInfo {
     pub subscribed: bool,
     /// Created by this client: kept after `TopicLost`, since servers publish without subscribing.
     pub created: bool,
+    /// An object root: messages on it are batches of field updates.
+    pub object: bool,
 }
 
 /// What the application must act on after [`ClientSession::handle`].
@@ -223,6 +225,23 @@ pub enum Event {
     Ok {
         /// The request.
         request: RequestId,
+    },
+    /// A `RegisterObjectType` request succeeded.
+    ObjectTypeRegistered {
+        /// The request.
+        request: RequestId,
+        /// Type id.
+        object_type: ObjectTypeId,
+    },
+    /// A `CreateObject` request succeeded; its topics are now known (see
+    /// [`ClientSession::topic`]).
+    ObjectCreated {
+        /// The request.
+        request: RequestId,
+        /// Root topic.
+        object: TopicAlias,
+        /// Field topics, in the type's order.
+        fields: Vec<TopicAlias>,
     },
     /// Now subscribed to a topic.
     TopicDiscovered {
@@ -271,6 +290,9 @@ pub struct ClientSession {
     state: ClientState,
     last_id: u32,
     pending_creates: HashMap<RequestId, (TopicName, Reliability)>,
+    pending_types: HashMap<RequestId, ObjectType>,
+    pending_objects: HashMap<RequestId, (ObjectTypeId, TopicName)>,
+    types: HashMap<ObjectTypeId, ObjectType>,
     topics: HashMap<TopicAlias, TopicInfo>,
     positions: PositionSeq,
 }
@@ -284,6 +306,9 @@ impl ClientSession {
             state: ClientState::AwaitingWelcome,
             last_id: 0,
             pending_creates: HashMap::new(),
+            pending_types: HashMap::new(),
+            pending_objects: HashMap::new(),
+            types: HashMap::new(),
             topics: HashMap::new(),
             positions: PositionSeq::default(),
         }
@@ -327,6 +352,22 @@ impl ClientSession {
                 self.pending_creates
                     .insert(id, (name.clone(), *reliability));
             }
+            Request::RegisterObjectType { object_type } => {
+                self.pending_types.insert(id, object_type.clone());
+            }
+            Request::CreateObject {
+                object_type, name, ..
+            } => {
+                if !self.types.contains_key(object_type) {
+                    return Err(SessionError::new(
+                        None,
+                        ErrorCode::UNKNOWN_OBJECT_TYPE,
+                        "object type not registered by this client",
+                    ));
+                }
+                self.pending_objects
+                    .insert(id, (*object_type, name.clone()));
+            }
             Request::DeleteTopic { topic } => {
                 self.topics.remove(topic);
                 self.positions.forget(Entity::Topic(*topic));
@@ -359,6 +400,8 @@ impl ClientSession {
             ) => {
                 if let Some(r) = request {
                     self.pending_creates.remove(&r);
+                    self.pending_types.remove(&r);
+                    self.pending_objects.remove(&r);
                 }
                 if code.is_fatal() {
                     self.state = ClientState::Closed;
@@ -379,7 +422,8 @@ impl ClientSession {
     fn handle_established(&mut self, msg: ServerMessage) -> Result<Event, SessionError> {
         if let ServerMessage::TopicCreated { topic, .. }
         | ServerMessage::TopicDiscovered { topic, .. }
-        | ServerMessage::TopicLost { topic } = &msg
+        | ServerMessage::TopicLost { topic }
+        | ServerMessage::ObjectCreated { object: topic, .. } = &msg
             && *topic == TopicAlias::POSITIONS
         {
             return Err(SessionError::violation("reserved topic alias"));
@@ -409,14 +453,35 @@ impl ClientSession {
                         reliability,
                         subscribed: false,
                         created: true,
+                        object: false,
                     });
                 Event::TopicCreated { request, topic }
             }
             ServerMessage::Ok { request } => Event::Ok { request },
+            ServerMessage::ObjectTypeRegistered {
+                request,
+                object_type,
+            } => {
+                let t = self
+                    .pending_types
+                    .remove(&request)
+                    .ok_or(SessionError::violation("unexpected object type registered"))?;
+                self.types.insert(object_type, t);
+                Event::ObjectTypeRegistered {
+                    request,
+                    object_type,
+                }
+            }
+            ServerMessage::ObjectCreated {
+                request,
+                object,
+                fields,
+            } => self.object_created(request, object, fields)?,
             ServerMessage::TopicDiscovered {
                 topic,
                 name,
                 reliability,
+                object,
             } => {
                 self.topics
                     .entry(topic)
@@ -426,6 +491,7 @@ impl ClientSession {
                         reliability,
                         subscribed: true,
                         created: false,
+                        object,
                     });
                 Event::TopicDiscovered { topic }
             }
@@ -442,6 +508,48 @@ impl ClientSession {
             ServerMessage::Welcome { .. } | ServerMessage::Error { .. } => {
                 unreachable!("handled by the caller")
             }
+        })
+    }
+
+    fn object_created(
+        &mut self,
+        request: RequestId,
+        object: TopicAlias,
+        fields: Vec<TopicAlias>,
+    ) -> Result<Event, SessionError> {
+        let (ty, name) = self
+            .pending_objects
+            .remove(&request)
+            .ok_or(SessionError::violation("unexpected object created"))?;
+        let t = &self.types[&ty];
+        if t.fields().len() != fields.len()
+            || fields
+                .iter()
+                .any(|&f| f == TopicAlias::POSITIONS || f == object)
+        {
+            return Err(SessionError::violation(
+                "object fields do not match its type",
+            ));
+        }
+        let created = |name, reliability, object| TopicInfo {
+            name,
+            reliability,
+            subscribed: false,
+            created: true,
+            object,
+        };
+        for (&alias, f) in fields.iter().zip(t.fields()) {
+            let field = TopicName::new(format!("{name}/{}", f.name))
+                .map_err(|_| SessionError::violation("object field name too long"))?;
+            self.topics
+                .insert(alias, created(field, f.reliability, false));
+        }
+        self.topics
+            .insert(object, created(name, Reliability::Reliable, true));
+        Ok(Event::ObjectCreated {
+            request,
+            object,
+            fields,
         })
     }
 
@@ -645,6 +753,7 @@ mod tests {
             topic,
             name: name("game/state"),
             reliability: Reliability::Reliable,
+            object: false,
         })
         .unwrap();
         c.handle(ServerMessage::TopicLost { topic }).unwrap();
@@ -655,6 +764,7 @@ mod tests {
             topic: other,
             name: name("x"),
             reliability: Reliability::Unreliable,
+            object: false,
         })
         .unwrap();
         c.handle(ServerMessage::TopicLost { topic: other }).unwrap();
@@ -768,5 +878,82 @@ mod tests {
             p.handle(msg).unwrap_err().code,
             ErrorCode::PROTOCOL_VIOLATION
         );
+    }
+
+    #[test]
+    fn created_object_registers_its_topics() {
+        use crate::{ObjectField, ObjectType, ObjectTypeId};
+        let (mut c, _s) = connect(Role::DedicatedServer);
+        let ty = ObjectType::new(
+            name("Player"),
+            vec![30.0, 12.0],
+            vec![
+                ObjectField {
+                    name: "T".into(),
+                    reliability: Reliability::Unreliable,
+                    level: 0,
+                },
+                ObjectField {
+                    name: "Life".into(),
+                    reliability: Reliability::Reliable,
+                    level: 1,
+                },
+            ],
+        )
+        .unwrap();
+        let p = Position {
+            world: 0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let create = |t| Request::CreateObject {
+            object_type: t,
+            name: name("P42"),
+            position: p,
+        };
+        // Creating needs a type this session registered.
+        assert!(c.request(create(ObjectTypeId(1))).is_err());
+        let (rid, _) = c
+            .request(Request::RegisterObjectType {
+                object_type: ty.clone(),
+            })
+            .unwrap();
+        c.handle(ServerMessage::ObjectTypeRegistered {
+            request: rid,
+            object_type: ObjectTypeId(1),
+        })
+        .unwrap();
+        let (oid, _) = c.request(create(ObjectTypeId(1))).unwrap();
+        // A field count that disagrees with the type is a broker bug.
+        let bad = ServerMessage::ObjectCreated {
+            request: oid,
+            object: TopicAlias(5),
+            fields: vec![TopicAlias(6)],
+        };
+        assert!(c.handle(bad).is_err());
+        let (mut c, _s) = connect(Role::DedicatedServer);
+        let (rid, _) = c
+            .request(Request::RegisterObjectType {
+                object_type: ty.clone(),
+            })
+            .unwrap();
+        c.handle(ServerMessage::ObjectTypeRegistered {
+            request: rid,
+            object_type: ObjectTypeId(1),
+        })
+        .unwrap();
+        let (oid, _) = c.request(create(ObjectTypeId(1))).unwrap();
+        c.handle(ServerMessage::ObjectCreated {
+            request: oid,
+            object: TopicAlias(5),
+            fields: vec![TopicAlias(6), TopicAlias(7)],
+        })
+        .unwrap();
+        assert!(c.topic(TopicAlias(5)).unwrap().object);
+        let life = c.topic(TopicAlias(7)).unwrap();
+        assert_eq!(life.name.as_str(), "P42/Life");
+        assert_eq!(life.reliability, Reliability::Reliable);
+        assert!(!life.object && life.created);
     }
 }

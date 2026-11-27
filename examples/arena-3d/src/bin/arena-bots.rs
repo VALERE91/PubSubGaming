@@ -6,7 +6,8 @@
 //! the process's CPU and memory and the measured window, to cut the broker's resource log.
 //!
 //! Usage: `arena-bots [--bots 100] [--duration 60] [--warmup 5] [--out bots.json]
-//!   [--label x] [--endpoints 8] [--transport quic|gns] [--broker addr] [--cert cert.der]`
+//!   [--label x] [--endpoints 8] [--transport quic|gns] [--broker addr] [--cert cert.der]
+//!   [--tick-hz 30] [--fire 0.08]` (input rate; chance per tick to fire while engaged)
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,6 +24,8 @@ use tokio::task::JoinSet;
 
 /// Bots engage enemies this close.
 const ENGAGE: f32 = 20.0;
+/// Default chance per tick to fire while engaged (`--fire`): bursts, not a held trigger.
+const FIRE: f32 = 0.08;
 
 /// What one bot saw during the measured window.
 #[derive(Debug, Default, Clone, Copy)]
@@ -139,8 +142,8 @@ fn report(
             "bots": bots, "duration_s": duration.as_secs(),
             "transport": arg("--transport").unwrap_or_else(|| "quic".into()),
             "label": arg("--label").unwrap_or_default(),
-            "tick_hz": TICK_HZ, "arena": arena_3d::ARENA, "radius": arena_3d::RADIUS,
-            "life_radius": arena_3d::LIFE_RADIUS,
+            "tick_hz": arg_or("--tick-hz", TICK_HZ), "arena": arena_3d::ARENA,
+            "fire": arg_or("--fire", FIRE),
         },
         "window_unix_ms": [window.0, window.1],
         "per_bot_per_s": {
@@ -170,6 +173,8 @@ struct Bot {
     seq: u32,
     wander: Vec2,
     wander_until: Instant,
+    /// Chance per tick to fire while engaged.
+    fire: f32,
 }
 
 impl Bot {
@@ -198,7 +203,7 @@ impl Bot {
             // Imperfect aim, so fights last a few seconds.
             let yaw = yaw_of(p - me.pos) + self.rng.range(-0.15, 0.15);
             // Bursts, not a held trigger: a fight lasts seconds, not one volley.
-            let fire = self.rng.next_f32() < 0.08;
+            let fire = self.rng.next_f32() < self.fire;
             (yaw, fire, Vec2::new(self.wander.x, 0.0))
         } else {
             // Turn away from walls ahead.
@@ -231,9 +236,11 @@ async fn play(mut c: Client, map: Arc<[Obstacle]>, measure_from: Instant, end: I
         seq: 0,
         wander: Vec2::ZERO,
         wander_until: Instant::now(),
+        fire: arg_or("--fire", FIRE),
     };
     let mut stats = Stats::default();
-    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / TICK_HZ));
+    let mut tick =
+        tokio::time::interval(Duration::from_secs_f64(1.0 / arg_or("--tick-hz", TICK_HZ)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = tokio::time::sleep_until(end.into());
     tokio::pin!(deadline);
@@ -256,7 +263,9 @@ async fn play(mut c: Client, map: Arc<[Obstacle]>, measure_from: Instant, end: I
             }
             e = c.next_event() => {
                 let Some(e) = e else { break };
-                if !on_event(&mut bot, e, measuring.then_some(&mut stats)) {
+                if !arena_3d::unpack(e)
+                    .all(|e| on_event(&mut bot, e, measuring.then_some(&mut stats)))
+                {
                     stats.disconnected = true;
                     break;
                 }
@@ -299,7 +308,7 @@ fn on_event(bot: &mut Bot, e: ClientEvent, stats: Option<&mut Stats>) -> bool {
                 Some(TopicKind::Life(_)) => s.lives += 1,
                 Some(TopicKind::Shot(_)) => s.shots += 1,
                 Some(TopicKind::Feed) => s.feed += 1,
-                Some(TopicKind::Root(_)) => s.spawns += 1,
+                Some(TopicKind::Root(_) | TopicKind::Spawn(_)) => s.spawns += 1,
                 _ => {}
             }
         }

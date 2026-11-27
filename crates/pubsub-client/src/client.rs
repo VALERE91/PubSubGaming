@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use pubsub_net::{Data, Outbox};
 use pubsub_proto::{
     ClientId, ClientMessage, ClientSession, Entity, ErrorCode, Event, FrameReader, Message,
-    Placement, Position, PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage,
-    TopicAlias, TopicInfo, TopicName, TopicStreamReader, WorldPlacement, read_datagram, varint,
+    ObjectType, ObjectTypeId, Placement, Position, PositionUpdate, Reliability, Request, RequestId,
+    Role, ServerMessage, TopicAlias, TopicInfo, TopicName, TopicStreamReader, WorldPlacement,
+    put_batch_entry, read_batch, read_datagram, varint,
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -22,12 +24,21 @@ use crate::{ClientConfig, Error, PublishError};
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Successful answer to a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     /// The request succeeded.
     Ok,
     /// `CreateTopic` succeeded with this alias.
     TopicCreated(TopicAlias),
+    /// `RegisterObjectType` succeeded with this id.
+    ObjectTypeRegistered(ObjectTypeId),
+    /// `CreateObject` succeeded.
+    ObjectCreated {
+        /// Root topic: publish updates here with [`Client::publish_object`].
+        object: TopicAlias,
+        /// Field topics, in the type's order.
+        fields: Vec<TopicAlias>,
+    },
 }
 
 /// Something the application must handle.
@@ -35,6 +46,16 @@ pub enum Reply {
 pub enum ClientEvent {
     /// A topic message.
     Message(Message),
+    /// An object update: fields published together, delivered together. Players get the
+    /// fields of the levels of detail their distance allows.
+    Object {
+        /// Root topic.
+        object: TopicAlias,
+        /// Who published it (dedicated servers only).
+        publisher: Option<ClientId>,
+        /// `(field topic, payload)`, in the publisher's order.
+        fields: Vec<(TopicAlias, Bytes)>,
+    },
     /// We are now subscribed to a topic.
     TopicDiscovered {
         /// Alias carried by its messages.
@@ -43,6 +64,8 @@ pub enum ClientEvent {
         name: TopicName,
         /// Datagram or stream.
         reliability: Reliability,
+        /// An object root (its messages arrive as [`ClientEvent::Object`]).
+        object: bool,
     },
     /// We are no longer subscribed to a topic.
     TopicLost {
@@ -124,7 +147,16 @@ pub(crate) struct Shared {
     pub(crate) session: Mutex<ClientSession>,
     pub(crate) pending: Mutex<Pending>,
     pub(crate) max_payload_len: usize,
+    /// Messages that arrived before their topic's discovery (control and data travel on
+    /// separate streams), released right after it.
+    pub(crate) early: Mutex<HashMap<TopicAlias, Vec<(Instant, Message)>>>,
 }
+
+/// How long a message for an undiscovered topic is held; older ones are stale (e.g. sent
+/// just before the topic was lost).
+const EARLY_TTL: Duration = Duration::from_secs(1);
+/// Held messages per topic, and topics with held messages.
+const EARLY_MAX: usize = 256;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Critical sections never leave the data half-updated.
@@ -215,7 +247,7 @@ impl Client {
         let linger = config.send_linger;
         let c = conn.clone();
         tokio::spawn(async move {
-            pubsub_net::send_loop(c, &s.outbox, send, linger).await;
+            pubsub_net::send_loop(c, &s.outbox, send, linger, false).await;
         });
         tokio::spawn(control_reader(
             shared.clone(),
@@ -243,6 +275,7 @@ impl Client {
             session: Mutex::new(session),
             pending: Mutex::new(HashMap::new()),
             max_payload_len: config.max_payload_len,
+            early: Mutex::new(HashMap::new()),
         });
         let (tx, events) = mpsc::channel(config.event_capacity.max(1));
         let client = Self {
@@ -354,8 +387,126 @@ impl Client {
         };
         match self.call(request).await? {
             Reply::TopicCreated(topic) => Ok(topic),
-            Reply::Ok => Err(Error::Closed),
+            _ => Err(Error::Closed),
         }
+    }
+
+    /// Registers an object type (or gets the identical one) and returns its id.
+    ///
+    /// # Errors
+    /// See [`Client::call`]; `TOPIC_MISMATCH` if a different type has the same name.
+    pub async fn register_object_type(
+        &self,
+        object_type: ObjectType,
+    ) -> Result<ObjectTypeId, Error> {
+        match self
+            .call(Request::RegisterObjectType { object_type })
+            .await?
+        {
+            Reply::ObjectTypeRegistered(id) => Ok(id),
+            _ => Err(Error::Closed),
+        }
+    }
+
+    /// Creates an object of a type this client registered: returns its root topic and its
+    /// field topics (type order). Move it with [`Client::set_topic_placement`] on the root.
+    ///
+    /// # Errors
+    /// See [`Client::call`]; `TOPIC_MISMATCH` if the name or a topic under it exists.
+    pub async fn create_object(
+        &self,
+        object_type: ObjectTypeId,
+        name: TopicName,
+        position: Position,
+    ) -> Result<(TopicAlias, Vec<TopicAlias>), Error> {
+        let request = Request::CreateObject {
+            object_type,
+            name,
+            position,
+        };
+        match self.call(request).await? {
+            Reply::ObjectCreated { object, fields } => Ok((object, fields)),
+            _ => Err(Error::Closed),
+        }
+    }
+
+    /// Queues an update of some fields of an object; never blocks. The reliable fields leave
+    /// as one stream frame and the unreliable ones as one datagram: each group arrives whole
+    /// or not at all (the two groups are independent).
+    ///
+    /// # Errors
+    /// [`PublishError::UnknownTopic`] if `object` is not a known object,
+    /// [`PublishError::NotAField`], [`PublishError::PayloadTooLarge`] if the unreliable
+    /// fields do not fit one datagram or the reliable ones exceed `max_payload_len`,
+    /// [`PublishError::OutboxFull`]. Nothing is queued on error.
+    pub fn publish_object(
+        &self,
+        object: TopicAlias,
+        fields: &[(TopicAlias, &[u8])],
+    ) -> Result<(), PublishError> {
+        let (mut reliable, mut unreliable) = (BytesMut::new(), BytesMut::new());
+        {
+            let session = lock(&self.shared.session);
+            let root = session
+                .topic(object)
+                .filter(|t| t.object)
+                .ok_or(PublishError::UnknownTopic(object))?;
+            let prefix = format!("{}/", root.name);
+            for &(field, payload) in fields {
+                let info = session
+                    .topic(field)
+                    .filter(|f| {
+                        f.name
+                            .as_str()
+                            .strip_prefix(&prefix)
+                            .is_some_and(|rest| !rest.contains('/'))
+                    })
+                    .ok_or(PublishError::NotAField(field))?;
+                let out = match info.reliability {
+                    Reliability::Reliable => &mut reliable,
+                    Reliability::Unreliable => &mut unreliable,
+                };
+                put_batch_entry(out, field, payload);
+            }
+        }
+        if !unreliable.is_empty() {
+            let len = unreliable.len();
+            let max = self
+                .shared
+                .link
+                .max_datagram_size()
+                .ok_or(PublishError::DatagramsUnsupported)?
+                .saturating_sub(varint::len(object.0.into()) + varint::len(len as u64));
+            if len > max {
+                return Err(PublishError::PayloadTooLarge { len, max });
+            }
+        }
+        if reliable.len() > self.shared.max_payload_len {
+            return Err(PublishError::PayloadTooLarge {
+                len: reliable.len(),
+                max: self.shared.max_payload_len,
+            });
+        }
+        let data = |payload: BytesMut| Data {
+            topic: object,
+            publisher: None,
+            key: 0,
+            payload: payload.freeze(),
+        };
+        if !reliable.is_empty() {
+            self.shared
+                .outbox
+                .push_data(Reliability::Reliable, data(reliable))
+                .map_err(|_| PublishError::OutboxFull)?;
+        }
+        if !unreliable.is_empty() {
+            // Unreliable pushes never overflow.
+            let _ = self
+                .shared
+                .outbox
+                .push_data(Reliability::Unreliable, data(unreliable));
+        }
+        Ok(())
     }
 
     /// Sends a player position to relevancy (dedicated servers; datagram, latest wins).
@@ -530,7 +681,7 @@ pub(crate) async fn handle_control(
         let Ok(msg) = ServerMessage::decode(body) else {
             return Err(protocol(shared));
         };
-        let event = {
+        let reply = {
             let mut session = lock(&shared.session);
             match session.handle(msg) {
                 Ok(Event::TopicDiscovered { topic }) => {
@@ -540,8 +691,22 @@ pub(crate) async fn handle_control(
                             topic,
                             name: info.name.clone(),
                             reliability: info.reliability,
+                            object: info.object,
                         })
                 }
+                Ok(Event::ObjectTypeRegistered {
+                    request,
+                    object_type,
+                }) => route(
+                    shared,
+                    request,
+                    Ok(Reply::ObjectTypeRegistered(object_type)),
+                ),
+                Ok(Event::ObjectCreated {
+                    request,
+                    object,
+                    fields,
+                }) => route(shared, request, Ok(Reply::ObjectCreated { object, fields })),
                 Ok(Event::TopicLost { topic }) => Some(ClientEvent::TopicLost { topic }),
                 Ok(Event::ClientConnected { client, role }) => {
                     Some(ClientEvent::ClientConnected { client, role })
@@ -569,10 +734,24 @@ pub(crate) async fn handle_control(
                 }
             }
         };
-        if let Some(e) = event
+        let discovered = match &reply {
+            Some(ClientEvent::TopicDiscovered { topic, .. }) => Some(*topic),
+            _ => None,
+        };
+        if let Some(e) = reply
             && tx.send(e).await.is_err()
         {
             return Err(Stop);
+        }
+        // Messages that outran the discovery follow it.
+        let held = discovered.and_then(|t| lock(&shared.early).remove(&t));
+        for (at, msg) in held.unwrap_or_default() {
+            if at.elapsed() < EARLY_TTL
+                && let Some(e) = event(shared, msg)
+                && tx.send(e).await.is_err()
+            {
+                return Err(Stop);
+            }
         }
     }
 }
@@ -599,18 +778,75 @@ async fn datagram_reader(
 ) {
     let with_publisher = lock(&shared.session).receives_publisher();
     while let Ok(d) = conn.read_datagram().await {
-        deliver_datagram(d, with_publisher, &tx);
+        deliver_datagram(&shared, d, with_publisher, &tx);
     }
 }
 
 /// Unreliable by nature: if the application is behind, drop rather than wait.
-pub(crate) fn deliver_datagram(d: Bytes, with_publisher: bool, tx: &mpsc::Sender<ClientEvent>) {
+pub(crate) fn deliver_datagram(
+    shared: &Shared,
+    d: Bytes,
+    with_publisher: bool,
+    tx: &mpsc::Sender<ClientEvent>,
+) {
     for msg in read_datagram(d, with_publisher) {
         let Ok(msg) = msg else {
             debug!("malformed datagram dropped");
             break;
         };
-        let _ = tx.try_send(ClientEvent::Message(msg));
+        if let Some(e) = event(shared, msg) {
+            let _ = tx.try_send(e);
+        }
+    }
+}
+
+/// A received topic message as an event: object updates are unpacked. `None` if it is held
+/// until a topic it names is discovered (its own, or an object field's), or dropped (a
+/// malformed object update).
+pub(crate) fn event(shared: &Shared, msg: Message) -> Option<ClientEvent> {
+    let (missing, fields) = {
+        let session = lock(&shared.session);
+        match session.topic(msg.topic) {
+            None => (Some(msg.topic), None),
+            Some(t) if !t.object => return Some(ClientEvent::Message(msg)),
+            Some(_) => {
+                let Ok(fields) = read_batch(msg.payload.clone()).collect::<Result<Vec<_>, _>>()
+                else {
+                    debug!("malformed object update dropped");
+                    return None;
+                };
+                let missing = fields
+                    .iter()
+                    .map(|(f, _)| *f)
+                    .find(|f| session.topic(*f).is_none());
+                (missing, Some(fields))
+            }
+        }
+    };
+    if let Some(alias) = missing {
+        hold(shared, alias, msg);
+        return None;
+    }
+    fields.map(|fields| ClientEvent::Object {
+        object: msg.topic,
+        publisher: msg.publisher,
+        fields,
+    })
+}
+
+/// Holds `msg` until `alias` is discovered (or [`EARLY_TTL`] passes).
+fn hold(shared: &Shared, alias: TopicAlias, msg: Message) {
+    let now = Instant::now();
+    let mut early = lock(&shared.early);
+    if early.len() >= EARLY_MAX {
+        early.retain(|_, v| v.last().is_some_and(|(at, _)| at.elapsed() < EARLY_TTL));
+    }
+    if early.len() < EARLY_MAX {
+        let held = early.entry(alias).or_default();
+        held.retain(|(at, _)| now.duration_since(*at) < EARLY_TTL);
+        if held.len() < EARLY_MAX {
+            held.push((now, msg));
+        }
     }
 }
 
@@ -642,7 +878,9 @@ async fn topic_stream(
             match reader.next_message() {
                 Ok(Some(msg)) => {
                     // Waiting here backpressures the broker through QUIC flow control.
-                    if tx.send(ClientEvent::Message(msg)).await.is_err() {
+                    if let Some(e) = event(&shared, msg)
+                        && tx.send(e).await.is_err()
+                    {
                         return;
                     }
                 }

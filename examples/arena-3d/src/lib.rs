@@ -10,11 +10,19 @@
 //! - `P{id}/Shot`: reliable [`Shot`] events (tracers).
 //! - `input/{id}`: unreliable [`Input`], player -> server.
 //! - `game/feed`: reliable kill feed ([`Kill`]), every player.
+//!
+//! With `arena-server --objects` each player is a pubsub object of type [`player_type`]
+//! instead: the root carries no value, [`Spawn`] moves to `P{id}/Spawn`, and every update
+//! (spawn and health together, a state, a shot) is one atomic object update. `Life` keeps
+//! its 12 m level of detail as the type's second level. Clients handle both modes.
 
 use std::net::SocketAddr;
 
 pub use bevy::math::Vec2;
-use pubsub_client::{CertificateDer, ClientConfig, ClientId, Position, Role, WorldPlacement};
+use pubsub_client::{
+    CertificateDer, ClientConfig, ClientEvent, ClientId, Message, ObjectField, ObjectType,
+    Position, Reliability, Role, TopicName, WorldPlacement,
+};
 
 /// Square arena edge, centered on the origin (meters).
 pub const ARENA: f32 = 100.0;
@@ -152,10 +160,16 @@ pub fn yaw_of(dir: Vec2) -> f32 {
 /// Moves a player one tick: `mv` is (strafe right, forward) in [-1, 1], relative to `yaw`.
 #[must_use]
 pub fn step(map: &[Obstacle], pos: Vec2, mv: Vec2, yaw: f32) -> Vec2 {
+    step_dt(map, pos, mv, yaw, DT)
+}
+
+/// [`step`] for a tick of `dt` seconds (servers run at other rates in load tests).
+#[must_use]
+pub fn step_dt(map: &[Obstacle], pos: Vec2, mv: Vec2, yaw: f32, dt: f32) -> Vec2 {
     let f = forward(yaw);
     let right = Vec2::new(-f.y, f.x);
     let vel = (right * mv.x + f * mv.y).clamp_length_max(1.0) * SPEED;
-    let mut p = pos + vel * DT;
+    let mut p = pos + vel * dt;
     for o in map.iter().filter(|o| o.prop != Prop::Border) {
         let closest = p.clamp(o.at - o.half, o.at + o.half);
         let d = p - closest;
@@ -231,9 +245,15 @@ pub fn position(p: Vec2) -> Position {
 /// The root topic's placement.
 #[must_use]
 pub fn placement(p: Vec2) -> WorldPlacement {
+    placement_r(p, RADIUS)
+}
+
+/// The root topic's placement with another relevancy radius (load tests: `--view`).
+#[must_use]
+pub fn placement_r(p: Vec2, radius: f32) -> WorldPlacement {
     WorldPlacement {
         position: position(p),
-        radius: RADIUS,
+        radius,
     }
 }
 
@@ -248,6 +268,8 @@ pub enum TopicKind {
     Life(ClientId),
     /// `P{id}/Shot`.
     Shot(ClientId),
+    /// `P{id}/Spawn` (objects mode; otherwise the spawn is the root's value).
+    Spawn(ClientId),
     /// `input/{id}`.
     Input(ClientId),
     /// `game/feed`.
@@ -271,6 +293,7 @@ impl TopicKind {
             "T" => Self::State(id),
             "Life" => Self::Life(id),
             "Shot" => Self::Shot(id),
+            "Spawn" => Self::Spawn(id),
             _ => return None,
         })
     }
@@ -283,6 +306,7 @@ impl TopicKind {
             Self::State(c) => format!("P{}/T", c.0),
             Self::Life(c) => format!("P{}/Life", c.0),
             Self::Shot(c) => format!("P{}/Shot", c.0),
+            Self::Spawn(c) => format!("P{}/Spawn", c.0),
             Self::Input(c) => format!("input/{}", c.0),
             Self::Feed => "game/feed".into(),
         }
@@ -527,6 +551,52 @@ impl Kill {
     }
 }
 
+/// The player object type (objects mode) for a relevancy `radius` ([`RADIUS`] normally; Life
+/// keeps the same proportion). Field order: Spawn, T, Life, Shot.
+///
+/// # Panics
+/// Never: the type is valid.
+#[must_use]
+pub fn player_type(radius: f32) -> ObjectType {
+    let field = |name: &str, reliability, level| ObjectField {
+        name: name.into(),
+        reliability,
+        level,
+    };
+    ObjectType::new(
+        TopicName::new("ArenaPlayer").expect("valid name"),
+        vec![radius, radius * LIFE_RADIUS / RADIUS],
+        vec![
+            field("Spawn", Reliability::Reliable, 0),
+            field("T", Reliability::Unreliable, 0),
+            field("Life", Reliability::Reliable, 1),
+            field("Shot", Reliability::Reliable, 0),
+        ],
+    )
+    .expect("valid type")
+}
+
+/// An event, with object updates unpacked into one message per field (so game code handles
+/// both modes alike).
+pub fn unpack(e: ClientEvent) -> impl Iterator<Item = ClientEvent> {
+    let (one, fields) = match e {
+        ClientEvent::Object {
+            publisher, fields, ..
+        } => (None, Some((publisher, fields))),
+        e => (Some(e), None),
+    };
+    let fields = fields.into_iter().flat_map(|(publisher, fields)| {
+        fields.into_iter().map(move |(topic, payload)| {
+            ClientEvent::Message(Message {
+                topic,
+                publisher,
+                payload,
+            })
+        })
+    });
+    one.into_iter().chain(fields)
+}
+
 /// Value of `--name <value>`, if given.
 #[must_use]
 pub fn arg(name: &str) -> Option<String> {
@@ -670,6 +740,7 @@ mod tests {
             TopicKind::State(c),
             TopicKind::Life(c),
             TopicKind::Shot(c),
+            TopicKind::Spawn(c),
             TopicKind::Input(c),
             TopicKind::Feed,
         ] {

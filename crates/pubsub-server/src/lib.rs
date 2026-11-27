@@ -19,7 +19,7 @@ mod server;
 mod shard;
 mod tls;
 
-pub use config::{Config, GnsConfig, RelevancyConfig, TlsConfig};
+pub use config::{Config, GnsConfig, Isolation, RelevancyConfig, TlsConfig};
 pub use server::Server;
 
 /// Startup errors.

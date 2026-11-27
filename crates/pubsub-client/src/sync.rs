@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use pubsub_proto::{
-    ClientId, Placement, Position, Reliability, Request, RequestId, TopicAlias, TopicInfo,
-    TopicName, WorldPlacement,
+    ClientId, ObjectType, ObjectTypeId, Placement, Position, Reliability, Request, RequestId,
+    TopicAlias, TopicInfo, TopicName, WorldPlacement,
 };
 
 use crate::{Client, ClientConfig, ClientEvent, Error, PublishError, Reply};
@@ -63,6 +63,41 @@ impl SyncClient {
             out.push(e);
         }
         out.len() - before
+    }
+
+    /// See [`Client::publish_object`].
+    ///
+    /// # Errors
+    /// See [`PublishError`].
+    pub fn publish_object(
+        &self,
+        object: TopicAlias,
+        fields: &[(TopicAlias, &[u8])],
+    ) -> Result<(), PublishError> {
+        self.client.publish_object(object, fields)
+    }
+
+    /// Blocking [`Client::register_object_type`].
+    ///
+    /// # Errors
+    /// See [`Client::call`].
+    pub fn register_object_type(&self, object_type: ObjectType) -> Result<ObjectTypeId, Error> {
+        self.runtime
+            .block_on(self.client.register_object_type(object_type))
+    }
+
+    /// Blocking [`Client::create_object`].
+    ///
+    /// # Errors
+    /// See [`Client::call`].
+    pub fn create_object(
+        &self,
+        object_type: ObjectTypeId,
+        name: TopicName,
+        position: Position,
+    ) -> Result<(TopicAlias, Vec<TopicAlias>), Error> {
+        self.runtime
+            .block_on(self.client.create_object(object_type, name, position))
     }
 
     /// See [`Client::send_request`].

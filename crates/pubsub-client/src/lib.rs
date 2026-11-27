@@ -19,8 +19,9 @@ use std::time::Duration;
 use bytes::Bytes;
 pub use client::{Client, ClientEvent, Reply};
 pub use pubsub_proto::{
-    ClientId, ErrorCode, Message, Placement, Position, Reliability, Request, RequestId, Role,
-    SessionError, TopicAlias, TopicFilter, TopicInfo, TopicName, WorldPlacement,
+    ClientId, ErrorCode, Message, ObjectField, ObjectType, ObjectTypeError, ObjectTypeId,
+    Placement, Position, Reliability, Request, RequestId, Role, SessionError, TopicAlias,
+    TopicFilter, TopicInfo, TopicName, WorldPlacement,
 };
 /// Re-exported for [`Client::connect_on`].
 pub use quinn;
@@ -198,4 +199,7 @@ pub enum PublishError {
     /// The connection does not support datagrams.
     #[error("datagrams unsupported")]
     DatagramsUnsupported,
+    /// `publish_object`: this topic is not a field of the object.
+    #[error("{0:?} is not a field of this object")]
+    NotAField(TopicAlias),
 }
