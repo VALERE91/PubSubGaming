@@ -42,6 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler libprotobuf-dev libssl-dev pkg-config libclang-dev
+      # The runner image ships extra LLVM versions without their headers; clang-sys would load
+      # the newest libclang and bindgen would then miss <stddef.h>. Use the one with -dev files.
+      - run: echo "LIBCLANG_PATH=$(ls -d /usr/lib/llvm-*/lib/libclang.so | sort -V | tail -1 | xargs dirname)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99"

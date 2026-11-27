@@ -30,7 +30,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::app::{Counters, Mode, Outbound, Phase, Recorder, Router, Traffic};
-use crate::metrics::{Host, Latency, Report, RunInfo, Sampler, every_second_until, histogram};
+use crate::metrics::{
+    Host, Latency, Report, RunInfo, Sampler, every_second_until, histogram, unix_ms,
+};
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -280,12 +282,14 @@ async fn server(a: ServerArgs) -> Result<(), Error> {
     router.phase.start_measuring();
     let mut sampler = Sampler::start(c.iface.as_deref());
     let start = Instant::now();
+    let start_ms = unix_ms();
     every_second_until(start + Duration::from_secs(c.duration), || {
         sampler.sample_rss();
     })
     .await;
     router.phase.finish();
     let window = start.elapsed().as_secs_f64();
+    let window_unix_ms = [start_ms, unix_ms()];
     let resources = sampler.finish();
     let (sent, app_bytes_sent) = router.sent.counts();
     let (received, app_bytes_received) = router.received.counts();
@@ -293,6 +297,7 @@ async fn server(a: ServerArgs) -> Result<(), Error> {
         run: c.info("server", None),
         host: Host::current(),
         window_s: window,
+        window_unix_ms,
         resources,
         sent,
         received,
@@ -399,10 +404,12 @@ async fn client(a: ClientArgs) -> Result<(), Error> {
     phase.start_measuring();
     let mut sampler = Sampler::start(c.iface.as_deref());
     let start = Instant::now();
+    let start_ms = unix_ms();
     let end = start + Duration::from_secs(c.duration);
     every_second_until(end, || sampler.sample_rss()).await;
     phase.finish();
     let window = start.elapsed().as_secs_f64();
+    let window_unix_ms = [start_ms, unix_ms()];
     let resources = sampler.finish();
     let mut hist = [histogram(), histogram()];
     let mut received = Counters::default();
@@ -416,6 +423,7 @@ async fn client(a: ClientArgs) -> Result<(), Error> {
         run: c.info("client", Some(traffic)),
         host: Host::current(),
         window_s: window,
+        window_unix_ms,
         resources,
         sent,
         received,
