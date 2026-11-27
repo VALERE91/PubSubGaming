@@ -465,15 +465,7 @@ pub async fn send_loop<C: ControlFrame>(
         let flushed = if shared_stream {
             flush_shared(&conn, batch, &mut control, &mut streams, &mut buf).await
         } else {
-            flush(
-                &conn,
-                batch,
-                &mut control,
-                &mut streams,
-                &mut overflow,
-                &mut buf,
-            )
-            .await
+            flush(&conn, batch, &mut control, &mut streams, &mut buf).await
         };
         if let Err(e) = flushed {
             debug!("send loop ended: {e}");
@@ -648,6 +640,52 @@ async fn flush_shared<C: ControlFrame>(
         finish: Vec::new(),
     };
     flush(conn, reliable, control, streams, &mut Spill::default(), buf).await?;
+    if batch.reliable.is_empty() {
+        return Ok(());
+    }
+    let key = TopicAlias::POSITIONS;
+    let mut c = Vec::with_capacity(2 * batch.reliable.len() + 1);
+    if let std::collections::hash_map::Entry::Vacant(e) = streams.entry(key) {
+        let s = conn
+            .open_uni()
+            .await
+            .map_err(quinn::WriteError::ConnectionLost)?;
+        put_shared_stream_header(buf);
+        c.push(buf.split().freeze());
+        e.insert(s);
+    }
+    for d in batch.reliable {
+        put_shared_frame_header(buf, d.topic, d.publisher, d.payload.len());
+        c.push(buf.split().freeze());
+        c.push(d.payload);
+    }
+    if let Some(stream) = streams.get_mut(&key)
+        && let Err(e) = stream.write_all_chunks(&mut c).await
+    {
+        if matches!(e, quinn::WriteError::ConnectionLost(_)) {
+            return Err(e);
+        }
+        // The peer stopped the stream: the next batch opens a new one.
+        streams.remove(&key);
+    }
+    Ok(())
+}
+
+/// [`flush`] with every reliable message on one shared stream, kept under the reserved alias.
+async fn flush_shared<C: ControlFrame>(
+    conn: &quinn::Connection,
+    batch: Batch<C>,
+    control: &mut quinn::SendStream,
+    streams: &mut HashMap<TopicAlias, quinn::SendStream>,
+    buf: &mut BytesMut,
+) -> Result<(), quinn::WriteError> {
+    let reliable = Batch {
+        control: batch.control,
+        unreliable: batch.unreliable,
+        reliable: Vec::new(),
+        finish: Vec::new(),
+    };
+    flush(conn, reliable, control, streams, buf).await?;
     if batch.reliable.is_empty() {
         return Ok(());
     }

@@ -49,7 +49,7 @@ cargo run --release -p pubsub-loadgen --features gns -- --transport gns --server
 Clients pick it with `ClientConfig::transport = Transport::Gns`. Control and datagrams have a
 lane each; reliable topics spread over `topic_lanes` ordered lanes (`alias % topic_lanes`), so
 topics sharing a lane stall together. GNS 1.6.0 mis-encodes lanes 8 and above: the build uses
-a patched copy (`third_party/README.md`). Receive polling adds up to `poll_us` (clients:
+a patched fork (see `[patch.crates-io]` in `Cargo.toml`). Receive polling adds up to `poll_us` (clients:
 `pubsub_client::set_gns_poll_interval`, loadgen `--gns-poll-us`).
 
 ### Isolation

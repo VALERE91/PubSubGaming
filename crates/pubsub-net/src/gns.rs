@@ -10,7 +10,7 @@
 //!   its root topic's lane. One topic lane ([`set_topic_lanes`]) is per-connection isolation,
 //!   like QUIC's shared stream.
 //!
-//! Lanes need the vendored GNS (`third_party/`): GNS 1.6.0 mis-encodes lanes 8 and above.
+//! Lanes need the patched GNS (`[patch.crates-io]`): GNS 1.6.0 mis-encodes lanes 8 and above.
 //! - [`END_TOPIC`]: `[topic alias]`, on the topic's lane: the topic stream is finished.
 
 use std::collections::HashMap;
