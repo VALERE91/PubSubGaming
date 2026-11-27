@@ -465,7 +465,15 @@ pub async fn send_loop<C: ControlFrame>(
         let flushed = if shared_stream {
             flush_shared(&conn, batch, &mut control, &mut streams, &mut buf).await
         } else {
-            flush(&conn, batch, &mut control, &mut streams, &mut buf).await
+            flush(
+                &conn,
+                batch,
+                &mut control,
+                &mut streams,
+                &mut overflow,
+                &mut buf,
+            )
+            .await
         };
         if let Err(e) = flushed {
             debug!("send loop ended: {e}");
@@ -685,7 +693,7 @@ async fn flush_shared<C: ControlFrame>(
         reliable: Vec::new(),
         finish: Vec::new(),
     };
-    flush(conn, reliable, control, streams, buf).await?;
+    flush(conn, reliable, control, streams, &mut Spill::default(), buf).await?;
     if batch.reliable.is_empty() {
         return Ok(());
     }
