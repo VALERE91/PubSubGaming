@@ -38,3 +38,5 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# game-networking-sockets-sys with the GNS lane-header fix (see [patch.crates-io] in Cargo.toml).
+allow-git = ["https://github.com/VALERE91/gns-rs"]
