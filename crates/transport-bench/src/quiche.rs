@@ -147,7 +147,11 @@ impl Endpoint {
     /// Runs until the socket fails, every sender is gone, or (client) the connection closed.
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Out>) {
         let gro = self.state.gro_segments().max(1);
-        let mut bufs = vec![vec![0u8; MAX_UDP * gro]; quinn_udp::BATCH_SIZE];
+        // One zeroed allocation per slot, so pages stay unresident until a read fills them
+        // (as quinn's buffers): `vec![vec![..]; n]` clones, which writes every page.
+        let mut bufs: Vec<Vec<u8>> = (0..quinn_udp::BATCH_SIZE)
+            .map(|_| vec![0u8; MAX_UDP * gro])
+            .collect();
         let mut meta = vec![RecvMeta::default(); quinn_udp::BATCH_SIZE];
         loop {
             let deadline = self
