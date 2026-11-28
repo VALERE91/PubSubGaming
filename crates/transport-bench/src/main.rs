@@ -10,11 +10,18 @@
 // "CoG" (the conference) and "GameNetworkingSockets" are prose here, not code.
 #![allow(clippy::doc_markdown)]
 
+// GNS links OpenSSL and quiche embeds BoringSSL: both export the same symbols, so one process
+// would run one library's calls on the other's code. Build twice (separate target dirs).
+#[cfg(all(feature = "gns", feature = "quiche"))]
+compile_error!("features `gns` and `quiche` are exclusive: build one binary for each");
+
 mod app;
 #[cfg(feature = "gns")]
 mod gns;
 mod metrics;
 mod quic;
+#[cfg(feature = "quiche")]
+mod quiche;
 mod tcp;
 mod udp;
 mod wire;
@@ -59,6 +66,9 @@ enum Transport {
     Tcp2,
     /// QUIC (quinn): datagrams + one bidirectional stream per client.
     Quic,
+    /// QUIC (Cloudflare quiche, sans-IO, over our quinn-udp sockets; needs the `quiche`
+    /// feature): same mapping as `quic`.
+    Quiche,
     /// Valve `GameNetworkingSockets` (needs the `gns` feature).
     Gns,
 }
@@ -268,6 +278,10 @@ async fn server(a: ServerArgs) -> Result<(), Error> {
         Transport::Udp => udp::serve(a.listen, router.clone())?,
         Transport::Tcp | Transport::Tcp2 => tcp::serve(a.listen, router.clone()).await?,
         Transport::Quic => quic::serve(a.listen, &router, c.profile == Profile::Best, c.threads())?,
+        #[cfg(feature = "quiche")]
+        Transport::Quiche => quiche::serve(a.listen, &router, c.profile == Profile::Best)?,
+        #[cfg(not(feature = "quiche"))]
+        Transport::Quiche => return Err("built without the quiche feature".into()),
         #[cfg(feature = "gns")]
         Transport::Gns => gns::serve(a.listen, router.clone())?,
         #[cfg(not(feature = "gns"))]
@@ -322,6 +336,8 @@ enum Connector {
         dual: bool,
     },
     Quic(quic::Connector),
+    #[cfg(feature = "quiche")]
+    Quiche(quiche::Connector),
     #[cfg(feature = "gns")]
     Gns(gns::Connector),
 }
@@ -333,6 +349,10 @@ impl Connector {
             Transport::Tcp => Self::Tcp { dual: false },
             Transport::Tcp2 => Self::Tcp { dual: true },
             Transport::Quic => Self::Quic(quic::Connector::new(c.profile == Profile::Best)?),
+            #[cfg(feature = "quiche")]
+            Transport::Quiche => Self::Quiche(quiche::Connector::new(c.profile == Profile::Best)),
+            #[cfg(not(feature = "quiche"))]
+            Transport::Quiche => return Err("built without the quiche feature".into()),
             #[cfg(feature = "gns")]
             Transport::Gns => Self::Gns(gns::Connector::new()?),
             #[cfg(not(feature = "gns"))]
@@ -350,6 +370,8 @@ impl Connector {
             Self::Udp => udp::connect(server, rec).await?,
             Self::Tcp { dual } => tcp::connect(server, id, *dual, rec).await?,
             Self::Quic(q) => q.connect(server, id, rec).await?,
+            #[cfg(feature = "quiche")]
+            Self::Quiche(q) => q.connect(server, id, rec).await?,
             #[cfg(feature = "gns")]
             Self::Gns(g) => g.connect(server, id, rec).await?,
         })
