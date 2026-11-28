@@ -13,6 +13,9 @@ workspace = true
 [features]
 # The GameNetworkingSockets backend (C++ build: cmake, protobuf, OpenSSL).
 gns = ["pubsub-net/gns"]
+# Cloudflare quiche over our own quinn-udp sockets (C build: BoringSSL via cmake). Exclusive
+# with `gns` (OpenSSL): build it into its own target dir, e.g. `--target-dir target/quiche`.
+quiche = ["dep:quiche", "dep:quinn-udp"]
 
 [dependencies]
 pubsub-net.workspace = true
@@ -21,6 +24,8 @@ bytes.workspace = true
 clap.workspace = true
 hdrhistogram.workspace = true
 quinn.workspace = true
+quinn-udp = { version = "0.5", optional = true }
+quiche = { version = "0.30", optional = true }
 rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true

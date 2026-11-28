@@ -53,6 +53,20 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --features $FEATURES -- -D warnings
       - run: cargo test --workspace --locked --features $FEATURES
 
+  # The quiche backend of transport-bench (BoringSSL via cmake). Its own build: it cannot share
+  # a binary with GNS, which links OpenSSL.
+  quiche:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p transport-bench --all-targets --locked --features quiche -- -D warnings
+      - run: cargo test -p transport-bench --locked --features quiche
+
   deny:
     runs-on: ubuntu-latest
     steps:
