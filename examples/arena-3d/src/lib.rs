@@ -645,10 +645,12 @@ pub fn client_config(role: Role) -> ClientConfig {
             #[cfg(feature = "gns")]
             {
                 config.transport = pubsub_client::Transport::Gns;
-                pubsub_client::set_gns_poll_interval(std::time::Duration::from_micros(arg_or(
-                    "--gns-poll-us",
-                    200,
-                )));
+                pubsub_client::set_gns_poll_interval(arg("--gns-poll-us").map(|v| {
+                    std::time::Duration::from_micros(
+                        v.parse()
+                            .unwrap_or_else(|_| panic!("invalid value for --gns-poll-us: {v}")),
+                    )
+                }));
             }
         }
         Some(t) => panic!("unknown --transport {t} (quic or gns)"),

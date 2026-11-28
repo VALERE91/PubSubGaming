@@ -42,7 +42,7 @@ fn broker(tweak: impl FnOnce(&mut Config)) -> Broker {
         gns: Some(GnsConfig {
             listen: free_port(),
             insecure: true,
-            poll_us: 200,
+            poll_us: None,
             topic_lanes: 8,
         }),
         ..Config::default()

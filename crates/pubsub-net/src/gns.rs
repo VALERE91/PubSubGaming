@@ -98,28 +98,58 @@ pub fn init() -> Result<&'static GnsGlobal, String> {
     Ok(global)
 }
 
-/// Microseconds GNS polling threads sleep after an empty pass (0 = busy polling).
-static POLL_IDLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(200);
+// GNS's manual poll mode, exported by the library but absent from its public headers (so
+// from the generated bindings): the service thread stops, and the caller of `Poll` runs its
+// work, blocking on GNS's sockets until a packet, a due timer, or a wakeup from a sending
+// thread (GNS polls its wake event in both modes), for at most `ms_max_wait` ms.
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn SteamNetworkingSockets_SetManualPollMode(manual: bool);
+    fn SteamNetworkingSockets_Poll(ms_max_wait: i32);
+}
 
-/// Sets how long GNS polling threads (broker and clients) sleep after an empty pass. GNS has
-/// no wakeup to wait on: a shorter interval cuts receive latency and costs idle CPU; zero
-/// polls without sleeping. Default 200 µs.
-pub fn set_poll_interval(interval: Duration) {
-    let us = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
+/// Microseconds GNS polling threads sleep after an empty pass (0 = busy polling), or
+/// [`MANUAL`] for GNS's manual poll mode.
+static POLL_IDLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(MANUAL);
+const MANUAL: u64 = u64::MAX;
+/// Longest wait in manual mode: packets, timers and sends wake it earlier, so this only
+/// bounds how late a polling thread notices it should stop.
+const MANUAL_MAX_WAIT_MS: i32 = 10;
+
+/// Sets how GNS polling threads (broker and clients; one per process) wait after an empty
+/// pass. `None` (default): GNS's manual poll mode, event-driven: the polling thread blocks on
+/// GNS's sockets and does the work of GNS's service thread, which stops. `Some(d)`: GNS keeps
+/// its service thread and the polling thread sleeps `d` between checks of the queues it
+/// fills (zero spins): receive latency up to `d`, idle CPU that grows as `d` shrinks.
+pub fn set_poll_interval(interval: Option<Duration>) {
+    let us = interval.map_or(MANUAL, |d| {
+        u64::try_from(d.as_micros()).unwrap_or(MANUAL - 1)
+    });
     POLL_IDLE_US.store(us, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The polling interval set by [`set_poll_interval`].
+/// The polling interval set by [`set_poll_interval`] (`None`: manual poll mode).
 #[must_use]
-pub fn poll_interval() -> Duration {
-    Duration::from_micros(POLL_IDLE_US.load(std::sync::atomic::Ordering::Relaxed))
+pub fn poll_interval() -> Option<Duration> {
+    match POLL_IDLE_US.load(std::sync::atomic::Ordering::Relaxed) {
+        MANUAL => None,
+        us => Some(Duration::from_micros(us)),
+    }
 }
 
-/// What a polling thread does after an empty pass: sleep for [`poll_interval`], or spin.
+/// What a polling thread does after an empty pass: in manual mode, run GNS until there is
+/// work; otherwise sleep for [`poll_interval`], or spin.
+#[allow(unsafe_code)]
 pub fn poll_idle() {
-    match poll_interval() {
-        Duration::ZERO => std::hint::spin_loop(),
-        d => std::thread::sleep(d),
+    let interval = poll_interval();
+    // Idempotent and cheap when unchanged; switching restarts or stops GNS's service thread.
+    // SAFETY: plain C calls on GNS's global state, which `init` started.
+    unsafe { SteamNetworkingSockets_SetManualPollMode(interval.is_none()) };
+    match interval {
+        // SAFETY: as above; manual mode is on, as GNS requires for `Poll`.
+        None => unsafe { SteamNetworkingSockets_Poll(MANUAL_MAX_WAIT_MS) },
+        Some(Duration::ZERO) => std::hint::spin_loop(),
+        Some(d) => std::thread::sleep(d),
     }
 }
 

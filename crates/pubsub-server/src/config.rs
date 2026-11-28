@@ -91,19 +91,16 @@ pub struct GnsConfig {
     /// anyone on the path can impersonate the broker. For benchmarks and trusted networks.
     #[serde(default)]
     pub insecure: bool,
-    /// Microseconds the polling thread sleeps after an empty pass (GNS has no wakeup to wait
-    /// on): shorter cuts latency, costs idle CPU; 0 polls without sleeping.
-    #[serde(default = "default_poll_us")]
-    pub poll_us: u64,
+    /// Unset (default): the polling thread waits in GNS's event-driven manual poll mode. Set:
+    /// it sleeps this many microseconds between polls instead (0 = busy polling), which
+    /// trades receive latency against idle CPU.
+    #[serde(default)]
+    pub poll_us: Option<u64>,
     /// Lanes reliable topics spread over (topic `alias % topic_lanes`), 1 to 253. Each lane
     /// is ordered: topics sharing one stall together. Ignored (1) with
     /// `isolation = "connection"`.
     #[serde(default = "default_topic_lanes")]
     pub topic_lanes: u16,
-}
-
-fn default_poll_us() -> u64 {
-    200
 }
 
 fn default_topic_lanes() -> u16 {
