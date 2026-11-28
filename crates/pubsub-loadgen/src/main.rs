@@ -20,9 +20,10 @@ struct Args {
     /// `quic`, or `gns` (needs the `gns` cargo feature and a broker GNS listener).
     #[arg(long, default_value = "quic", value_parser = ["quic", "gns"])]
     transport: String,
-    /// GNS polling interval in microseconds (0 = busy polling).
-    #[arg(long, default_value_t = 200)]
-    gns_poll_us: u64,
+    /// GNS: sleep this many microseconds between polls (0 = busy polling) instead of GNS's
+    /// event-driven manual poll mode (the default).
+    #[arg(long)]
+    gns_poll_us: Option<u64>,
     /// Broker certificate (DER), e.g. written by `pubsub-server --dev --dev-cert-out`. Required
     /// with QUIC.
     #[arg(long)]
@@ -123,7 +124,7 @@ fn json_report(a: &Args, r: &pubsub_loadgen::Report) -> String {
 async fn main() -> ExitCode {
     let a = Args::parse();
     #[cfg(feature = "gns")]
-    pubsub_client::set_gns_poll_interval(Duration::from_micros(a.gns_poll_us));
+    pubsub_client::set_gns_poll_interval(a.gns_poll_us.map(Duration::from_micros));
     let transport = if a.transport == "gns" {
         Transport::Gns
     } else {

@@ -38,10 +38,11 @@ pub fn endpoint(bind: SocketAddr, socket_buffer_bytes: usize) -> std::io::Result
 pub use rustls::pki_types::CertificateDer;
 pub use sync::SyncClient;
 
-/// Sets how long the GNS polling thread sleeps after an empty pass (default 200 µs; zero
-/// polls without sleeping): GNS's receive latency against idle CPU.
+/// Sets how the GNS polling thread waits for work: `None` (default), GNS's event-driven
+/// manual poll mode; `Some(d)`, sleep `d` between checks (zero spins), which trades receive
+/// latency against idle CPU.
 #[cfg(feature = "gns")]
-pub fn set_gns_poll_interval(interval: Duration) {
+pub fn set_gns_poll_interval(interval: Option<Duration>) {
     pubsub_net::gns::set_poll_interval(interval);
 }
 

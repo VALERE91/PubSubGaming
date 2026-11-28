@@ -77,7 +77,8 @@ pub(crate) struct RunInfo {
     pub(crate) warmup_s: u64,
     pub(crate) duration_s: u64,
     pub(crate) threads: usize,
-    pub(crate) gns_poll_us: Option<u64>,
+    /// `manual` (GNS manual poll mode) or the sleep between polls, e.g. `200us`.
+    pub(crate) gns_poll: Option<String>,
     pub(crate) gns_lanes: Option<u16>,
     pub(crate) gns_send_rate_min: Option<i32>,
     pub(crate) label: String,

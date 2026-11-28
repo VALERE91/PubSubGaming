@@ -101,9 +101,10 @@ struct Common {
     /// Report path (default: stdout).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// GNS: microseconds the polling threads sleep after an empty pass (0 = busy polling).
-    #[arg(long, default_value_t = 200)]
-    gns_poll_us: u64,
+    /// GNS: sleep this many microseconds between polls (0 = busy polling) instead of GNS's
+    /// event-driven manual poll mode (the default).
+    #[arg(long)]
+    gns_poll_us: Option<u64>,
     /// GNS: 1 lane, or 2 (reliable messages on their own lane, as in the CoG study; hits a
     /// GNS 1.6.0 bug).
     #[arg(long, default_value_t = 1)]
@@ -185,7 +186,10 @@ impl Common {
             warmup_s: self.warmup,
             duration_s: self.duration,
             threads: self.threads(),
-            gns_poll_us: (self.transport == Transport::Gns).then_some(self.gns_poll_us),
+            gns_poll: (self.transport == Transport::Gns).then(|| {
+                self.gns_poll_us
+                    .map_or_else(|| "manual".to_owned(), |us| format!("{us}us"))
+            }),
             gns_lanes: (self.transport == Transport::Gns).then_some(self.gns_lanes),
             gns_send_rate_min: (self.transport == Transport::Gns).then_some(self.gns_send_rate_min),
             label: self.label.clone(),

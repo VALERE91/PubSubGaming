@@ -1,8 +1,8 @@
 //! Valve GameNetworkingSockets: unreliable and reliable messages, Nagle off (as in the CoG
-//! study). GNS has no event to wait on, so each side polls: one thread per process receives
-//! for every connection (server: the listen socket's poll group; clients: one shared poll
-//! group) and sleeps `poll` between empty passes. That interval is GNS's latency/CPU
-//! trade-off, swept with `--gns-poll-us`.
+//! study). One thread per process receives for every connection (server: the listen socket's
+//! poll group; clients: one shared poll group). By default it waits in GNS's event-driven
+//! manual poll mode; `--gns-poll-us N` keeps GNS's service thread and sleeps N µs between
+//! empty passes instead, GNS's latency/CPU trade-off without an event to wait on.
 //!
 //! Lanes are off by default (one lane). `--gns-lanes N` configures N lanes: unreliable
 //! messages stay on lane 0 and reliable messages rotate over lanes 1..N-1, which exercises
@@ -39,8 +39,8 @@ static NEXT_LANE: AtomicU32 = AtomicU32::new(0);
 static SEND_RATE_MIN: OnceLock<i32> = OnceLock::new();
 
 /// Applies the GNS options; call before `serve` or `Connector::new`.
-pub(crate) fn configure(poll_us: u64, lanes: u16, send_rate_min: i32) {
-    pubsub_net::gns::set_poll_interval(Duration::from_micros(poll_us));
+pub(crate) fn configure(poll_us: Option<u64>, lanes: u16, send_rate_min: i32) {
+    pubsub_net::gns::set_poll_interval(poll_us.map(Duration::from_micros));
     LANES.store(lanes.clamp(1, 255), Ordering::Relaxed);
     let _ = SEND_RATE_MIN.set(send_rate_min);
 }
