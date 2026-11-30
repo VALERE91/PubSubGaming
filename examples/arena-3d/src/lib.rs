@@ -426,6 +426,27 @@ impl State {
     }
 }
 
+/// Microseconds since the Unix epoch (the wall clock that server and bots share on one host).
+#[must_use]
+pub fn unix_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
+/// Appends the send time ([`unix_us`]) to an encoded [`State`] (`arena-server --stamp`), so a
+/// receiver on the same host measures how old the state is when it arrives. Decoders ignore
+/// the extra 8 bytes.
+pub fn stamp(state: &mut Vec<u8>) {
+    state.extend_from_slice(&unix_us().to_le_bytes());
+}
+
+/// The send time [`stamp`] appended to a state, if any.
+#[must_use]
+pub fn stamp_of(state: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(state.get(19..27)?.try_into().ok()?))
+}
+
 /// Who a player is, retained on the root topic.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Spawn {
@@ -732,6 +753,16 @@ mod tests {
         };
         assert_eq!(Spawn::decode(&sp.encode()), Some(sp));
         assert_eq!(State::decode(&[0; 18]), None);
+        let mut stamped = s.encode();
+        assert_eq!(stamp_of(&stamped), None);
+        let before = unix_us();
+        stamp(&mut stamped);
+        assert_eq!(
+            State::decode(&stamped),
+            Some(s),
+            "decoders ignore the stamp"
+        );
+        assert!(stamp_of(&stamped).is_some_and(|t| t >= before && t <= unix_us()));
     }
 
     #[test]

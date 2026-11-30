@@ -4,6 +4,9 @@
 //! relevancy delivers, aims at the nearest visible enemy (line of sight with the shared map),
 //! wanders otherwise, and sends one input per tick. At the end it writes a JSON report with
 //! the process's CPU and memory and the measured window, to cut the broker's resource log.
+//! When the server stamps its states (`arena-server --stamp`), the report also gives their
+//! staleness: from the server's publish to the bot's receipt, through the broker, on one
+//! host's clock.
 //!
 //! Usage: `arena-bots [--bots 100] [--duration 60] [--warmup 5] [--out bots.json]
 //!   [--label x] [--endpoints 8] [--transport quic|gns] [--broker addr] [--cert cert.der]
@@ -12,6 +15,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use hdrhistogram::Histogram;
 
 use arena_3d::{
     Input, Obstacle, RANGE, Rng, State, TICK_HZ, TopicKind, Vec2, arena, arg, arg_or,
@@ -26,6 +31,11 @@ use tokio::task::JoinSet;
 const ENGAGE: f32 = 20.0;
 /// Default chance per tick to fire while engaged (`--fire`): bursts, not a held trigger.
 const FIRE: f32 = 0.08;
+
+/// Staleness histogram in microseconds: 1 µs to 60 s, 3 significant digits.
+fn staleness_histogram() -> Histogram<u64> {
+    Histogram::new_with_bounds(1, 60_000_000, 3).expect("valid bounds")
+}
 
 /// What one bot saw during the measured window.
 #[derive(Debug, Default, Clone, Copy)]
@@ -109,11 +119,13 @@ async fn main() {
     let resources = sampler.finish();
     let window_end = unix_ms();
     let mut total = Stats::default();
+    let mut stale = staleness_histogram();
     let mut disconnects = 0;
     while let Some(r) = running.join_next().await {
-        let s = r.expect("bot task");
+        let (s, h) = r.expect("bot task");
         disconnects += u64::from(s.disconnected);
         total.add(&s);
+        stale.add(&h).expect("same bounds");
     }
     report(
         bots,
@@ -122,9 +134,11 @@ async fn main() {
         &total,
         disconnects,
         &resources,
+        &stale,
     );
 }
 
+#[allow(clippy::cast_precision_loss)] // counts and microseconds stay far below 2^52
 fn report(
     bots: usize,
     duration: Duration,
@@ -132,10 +146,9 @@ fn report(
     t: &Stats,
     disconnects: u64,
     resources: &Resources,
+    stale: &Histogram<u64>,
 ) {
-    #[allow(clippy::cast_precision_loss)]
     let per_bot_s = |v: u64| v as f64 / bots.max(1) as f64 / duration.as_secs_f64().max(1e-9);
-    #[allow(clippy::cast_precision_loss)]
     let visible = t.visible_sum as f64 / t.ticks.max(1) as f64;
     let v = serde_json::json!({
         "scenario": {
@@ -154,6 +167,15 @@ fn report(
             "discovered": per_bot_s(t.discovered), "lost": per_bot_s(t.lost),
         },
         "mean_visible_players": visible,
+        // Server publish to bot receipt, ms (empty unless the server ran with --stamp).
+        "state_staleness_ms": (!stale.is_empty()).then(|| {
+            let q = |x: f64| stale.value_at_quantile(x) as f64 / 1000.0;
+            serde_json::json!({
+                "count": stale.len(), "mean": stale.mean() / 1000.0,
+                "p50": q(0.5), "p90": q(0.9), "p99": q(0.99), "p999": q(0.999),
+                "max": stale.max() as f64 / 1000.0,
+            })
+        }),
         "disconnects": disconnects,
         "bots_resources": resources,
     });
@@ -225,7 +247,12 @@ impl Bot {
     }
 }
 
-async fn play(mut c: Client, map: Arc<[Obstacle]>, measure_from: Instant, end: Instant) -> Stats {
+async fn play(
+    mut c: Client,
+    map: Arc<[Obstacle]>,
+    measure_from: Instant,
+    end: Instant,
+) -> (Stats, Histogram<u64>) {
     let me = c.id();
     let mut bot = Bot {
         me,
@@ -239,6 +266,7 @@ async fn play(mut c: Client, map: Arc<[Obstacle]>, measure_from: Instant, end: I
         fire: arg_or("--fire", FIRE),
     };
     let mut stats = Stats::default();
+    let mut stale = staleness_histogram();
     let mut tick =
         tokio::time::interval(Duration::from_secs_f64(1.0 / arg_or("--tick-hz", TICK_HZ)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -263,8 +291,9 @@ async fn play(mut c: Client, map: Arc<[Obstacle]>, measure_from: Instant, end: I
             }
             e = c.next_event() => {
                 let Some(e) = e else { break };
-                if !arena_3d::unpack(e)
-                    .all(|e| on_event(&mut bot, e, measuring.then_some(&mut stats)))
+                if !arena_3d::unpack(e).all(|e| {
+                    on_event(&mut bot, e, measuring.then_some((&mut stats, &mut stale)))
+                })
                 {
                     stats.disconnected = true;
                     break;
@@ -273,13 +302,21 @@ async fn play(mut c: Client, map: Arc<[Obstacle]>, measure_from: Instant, end: I
         }
     }
     c.close();
-    stats
+    (stats, stale)
 }
 
-/// Updates the bot's view; returns false when disconnected.
-fn on_event(bot: &mut Bot, e: ClientEvent, stats: Option<&mut Stats>) -> bool {
+/// Updates the bot's view, and while measuring its stats and the staleness of stamped
+/// states; returns false when disconnected.
+fn on_event(
+    bot: &mut Bot,
+    e: ClientEvent,
+    measuring: Option<(&mut Stats, &mut Histogram<u64>)>,
+) -> bool {
     let mut scratch = Stats::default();
-    let s = stats.unwrap_or(&mut scratch);
+    let (s, stale) = match measuring {
+        Some((s, h)) => (s, Some(h)),
+        None => (&mut scratch, None),
+    };
     match e {
         ClientEvent::TopicDiscovered { topic, name, .. } => {
             s.discovered += 1;
@@ -301,6 +338,9 @@ fn on_event(bot: &mut Bot, e: ClientEvent, stats: Option<&mut Stats>) -> bool {
             match bot.topics.get(&m.topic) {
                 Some(TopicKind::State(id)) => {
                     s.states += 1;
+                    if let (Some(h), Some(sent)) = (stale, arena_3d::stamp_of(&m.payload)) {
+                        let _ = h.record(arena_3d::unix_us().saturating_sub(sent).max(1));
+                    }
                     if let Some(st) = State::decode(&m.payload) {
                         bot.states.insert(*id, st);
                     }
