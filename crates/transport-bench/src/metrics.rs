@@ -81,6 +81,8 @@ pub(crate) struct RunInfo {
     pub(crate) gns_poll: Option<String>,
     pub(crate) gns_lanes: Option<u16>,
     pub(crate) gns_send_rate_min: Option<i32>,
+    /// quiche: how long an ACK may wait for data to ride on (0 = acknowledge on every pass).
+    pub(crate) quiche_ack_delay_ms: Option<u64>,
     pub(crate) label: String,
 }
 
