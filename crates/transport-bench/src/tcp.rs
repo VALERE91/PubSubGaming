@@ -4,6 +4,12 @@
 //! within each.
 //!
 //! A connection starts with a hello: `[client id: u32][channel: u8]` (2 = both channels).
+//!
+//! [`Tune`] applies thin-stream linear timeouts to every socket, on both sides (each side sends,
+//! so each side retransmits). The rest of the tuned TCP profile is set per network namespace by
+//! the bench scripts, since an unprivileged process may not pick BBR itself: the namespace's
+//! default congestion controller and its route's minimum retransmission timeout (`rto_min`).
+//! The report records the controller the namespace used ([`congestion_control`]).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -19,6 +25,37 @@ use crate::app::{Deliver, Outbound, Recorder, Router};
 use crate::wire::{self, Channel};
 
 const BOTH: u8 = 2;
+
+/// Per-socket TCP settings; the default changes nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Tune {
+    /// `TCP_THIN_LINEAR_TIMEOUTS`: linear instead of exponential RTO backoff on thin streams.
+    pub(crate) thin: bool,
+}
+
+impl Tune {
+    fn apply(self, s: &TcpStream) -> std::io::Result<()> {
+        if !self.thin {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            socket2::SockRef::from(s).set_tcp_thin_linear_timeouts(true)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = s;
+            Err(std::io::Error::other("--tcp-thin is Linux only"))
+        }
+    }
+}
+
+/// The congestion controller new TCP sockets get in this network namespace (Linux).
+pub(crate) fn congestion_control() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
 
 /// Writes queued frames, batching whatever is queued into one write.
 fn writer(mut w: OwnedWriteHalf) -> mpsc::UnboundedSender<Bytes> {
@@ -69,13 +106,21 @@ impl Deliver for ToClient {
 
 type Pending = Mutex<HashMap<u32, [Option<mpsc::UnboundedSender<Bytes>>; 2]>>;
 
-pub(crate) async fn serve(listen: SocketAddr, router: Arc<Router>) -> std::io::Result<SocketAddr> {
+pub(crate) async fn serve(
+    listen: SocketAddr,
+    router: Arc<Router>,
+    tune: Tune,
+) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;
     let pending: Arc<Pending> = Arc::default();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (router, pending) = (router.clone(), pending.clone());
+            if let Err(e) = tune.apply(&stream) {
+                eprintln!("tcp tuning refused ({tune:?}): {e}");
+                continue;
+            }
             tokio::spawn(async move {
                 let _ = stream.set_nodelay(true);
                 let (mut r, w) = stream.into_split();
@@ -121,9 +166,11 @@ async fn open(
     id: u32,
     ch: u8,
     rec: Arc<Recorder>,
+    tune: Tune,
 ) -> std::io::Result<mpsc::UnboundedSender<Bytes>> {
     let stream = TcpStream::connect(server).await?;
     stream.set_nodelay(true)?;
+    tune.apply(&stream)?;
     let (r, mut w) = stream.into_split();
     let mut hello = id.to_be_bytes().to_vec();
     hello.push(ch);
@@ -137,14 +184,15 @@ pub(crate) async fn connect(
     id: u32,
     dual: bool,
     rec: Arc<Recorder>,
+    tune: Tune,
 ) -> std::io::Result<Arc<dyn Outbound>> {
     let writers = if dual {
         [
-            open(server, id, 0, rec.clone()).await?,
-            open(server, id, 1, rec).await?,
+            open(server, id, 0, rec.clone(), tune).await?,
+            open(server, id, 1, rec, tune).await?,
         ]
     } else {
-        let tx = open(server, id, BOTH, rec).await?;
+        let tx = open(server, id, BOTH, rec, tune).await?;
         [tx.clone(), tx]
     };
     Ok(Arc::new(ToServer(writers)))

@@ -26,27 +26,47 @@ pub(crate) enum Mode {
 }
 
 /// Warmup, measuring, done: counters and histograms only record while measuring.
+///
+/// The client also sets a delivery window, `[start, cut)` in its clock (µs): the messages it
+/// sends in it are counted, and so are those of them that come back while measuring. The cut
+/// leaves them the rest of the measured window to arrive, so the delivered fraction needs no
+/// longer run, and a message later than that counts as lost (for a game it is).
 #[derive(Debug, Default)]
-pub(crate) struct Phase(AtomicU8);
+pub(crate) struct Phase {
+    state: AtomicU8,
+    delivery: [AtomicU64; 2],
+}
 
 impl Phase {
     const MEASURING: u8 = 1;
     const DONE: u8 = 2;
 
     pub(crate) fn measuring(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == Self::MEASURING
+        self.state.load(Ordering::Relaxed) == Self::MEASURING
     }
 
     pub(crate) fn done(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == Self::DONE
+        self.state.load(Ordering::Relaxed) == Self::DONE
     }
 
     pub(crate) fn start_measuring(&self) {
-        self.0.store(Self::MEASURING, Ordering::Relaxed);
+        self.state.store(Self::MEASURING, Ordering::Relaxed);
     }
 
     pub(crate) fn finish(&self) {
-        self.0.store(Self::DONE, Ordering::Relaxed);
+        self.state.store(Self::DONE, Ordering::Relaxed);
+    }
+
+    /// Sets the delivery window (call before [`Self::start_measuring`]).
+    pub(crate) fn set_delivery_window(&self, start_us: u64, cut_us: u64) {
+        self.delivery[0].store(start_us, Ordering::Relaxed);
+        self.delivery[1].store(cut_us, Ordering::Relaxed);
+    }
+
+    /// Whether a message sent at `sent_us` belongs to the delivery window.
+    pub(crate) fn in_delivery_window(&self, sent_us: u64) -> bool {
+        let cut = self.delivery[1].load(Ordering::Relaxed);
+        cut > 0 && (self.delivery[0].load(Ordering::Relaxed)..cut).contains(&sent_us)
     }
 }
 
@@ -162,15 +182,33 @@ pub(crate) struct Traffic {
     pub(crate) payload: usize,
 }
 
+/// What the clients sent: everything measured, and the part in the delivery window.
+#[derive(Debug, Default)]
+pub(crate) struct Sent {
+    pub(crate) all: Counters,
+    pub(crate) for_delivery: Counters,
+}
+
 /// How a client sends; implemented by each transport. Must not block.
 pub(crate) trait Outbound: Send + Sync + 'static {
     fn send(&self, ch: Channel, msg: Bytes);
 }
 
+/// Latency histograms and the highest sequence number seen, per channel.
+struct Seen {
+    hist: [Histogram<u64>; 2],
+    max_seq: [u64; 2],
+}
+
 /// Measurements of one client (its own lock: uncontended).
 pub(crate) struct Recorder {
-    hist: Mutex<[Histogram<u64>; 2]>,
+    seen: Mutex<Seen>,
     pub(crate) received: Counters,
+    /// Messages sent in the delivery window that came back (see [`Phase`]).
+    pub(crate) delivered: Counters,
+    /// Messages that arrived after a later one of the same channel: the path reordered them
+    /// (raw UDP and datagrams show it; ordered streams hide it from the application).
+    pub(crate) reordered: Counters,
     epoch: Instant,
     phase: Arc<Phase>,
 }
@@ -178,8 +216,13 @@ pub(crate) struct Recorder {
 impl Recorder {
     pub(crate) fn new(epoch: Instant, phase: Arc<Phase>) -> Self {
         Self {
-            hist: Mutex::new([histogram(), histogram()]),
+            seen: Mutex::new(Seen {
+                hist: [histogram(), histogram()],
+                max_seq: [0; 2],
+            }),
             received: Counters::default(),
+            delivered: Counters::default(),
+            reordered: Counters::default(),
             epoch,
             phase,
         }
@@ -194,14 +237,24 @@ impl Recorder {
             return;
         };
         let now = now_us(self.epoch);
+        let i = h.channel.index();
         self.received.add(h.channel, msg.len());
-        let _ = lock(&self.hist)[h.channel.index()].record(now.saturating_sub(h.sent_us).max(1));
+        if self.phase.in_delivery_window(h.sent_us) {
+            self.delivered.add(h.channel, msg.len());
+        }
+        let mut seen = lock(&self.seen);
+        if h.seq < seen.max_seq[i] {
+            self.reordered.add(h.channel, msg.len());
+        } else {
+            seen.max_seq[i] = h.seq;
+        }
+        let _ = seen.hist[i].record(now.saturating_sub(h.sent_us).max(1));
     }
 
     pub(crate) fn merge_into(&self, out: &mut [Histogram<u64>; 2]) {
-        let h = lock(&self.hist);
+        let seen = lock(&self.seen);
         for ch in Channel::ALL {
-            let _ = out[ch.index()].add(&h[ch.index()]);
+            let _ = out[ch.index()].add(&seen.hist[ch.index()]);
         }
     }
 }
@@ -218,7 +271,7 @@ pub(crate) async fn drive(
     traffic: Traffic,
     epoch: Instant,
     phase: Arc<Phase>,
-    sent: Arc<Counters>,
+    sent: Arc<Sent>,
     phase_offset: f64,
 ) {
     let period = |hz: u32| Duration::from_secs(1) / hz.max(1);
@@ -244,17 +297,23 @@ pub(crate) async fn drive(
             || (ch == Channel::Reliable && traffic.reliable_hz > 0)
         {
             seq[i] += 1;
+            let sent_us = now_us(epoch);
             let msg = wire::encode(
                 Header {
                     channel: ch,
                     sender: id,
                     seq: seq[i],
-                    sent_us: now_us(epoch),
+                    sent_us,
                 },
                 traffic.payload,
             );
             if phase.measuring() {
-                sent.add(ch, msg.len());
+                sent.all.add(ch, msg.len());
+            }
+            // By timestamp alone, as the recorder counts it (the window opens just before
+            // measuring starts).
+            if phase.in_delivery_window(sent_us) {
+                sent.for_delivery.add(ch, msg.len());
             }
             out.send(ch, msg);
         }
@@ -296,6 +355,37 @@ mod tests {
             },
             64,
         )
+    }
+
+    fn at(seq: u64, sent_us: u64) -> Bytes {
+        wire::encode(
+            Header {
+                channel: Channel::Unreliable,
+                sender: 0,
+                seq,
+                sent_us,
+            },
+            64,
+        )
+    }
+
+    #[test]
+    fn recorder_counts_reordering_and_the_delivery_window() {
+        let phase = Arc::new(Phase::default());
+        let rec = Recorder::new(Instant::now(), phase.clone());
+        rec.on_message(&at(1, 150)); // before measuring: ignored
+        phase.set_delivery_window(100, 200);
+        phase.start_measuring();
+        for (seq, sent) in [(2, 50), (3, 120), (5, 150), (4, 140), (6, 250)] {
+            rec.on_message(&at(seq, sent));
+        }
+        let (received, _) = rec.received.counts();
+        let (delivered, _) = rec.delivered.counts();
+        let (reordered, _) = rec.reordered.counts();
+        assert_eq!(received.unreliable, 5);
+        assert_eq!(delivered.unreliable, 3, "sent at 120, 150 and 140 only");
+        assert_eq!(reordered.unreliable, 1, "seq 4 after seq 5");
+        assert!(!phase.in_delivery_window(200));
     }
 
     #[test]
