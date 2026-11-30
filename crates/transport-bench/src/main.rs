@@ -36,10 +36,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::app::{Counters, Mode, Outbound, Phase, Recorder, Router, Traffic};
+use crate::app::{Counters, Mode, Outbound, Phase, Recorder, Router, Sent, Traffic, now_us};
 use crate::metrics::{
-    Host, Latency, Report, RunInfo, Sampler, every_second_until, histogram, unix_ms,
+    Delivery, Host, Latency, Report, RunInfo, Sampler, every_second_until, histogram, unix_ms,
 };
+
+/// At most this much of the measured window's end is left out of the delivery count, so that
+/// the messages counted have time to arrive.
+const DELIVERY_TAIL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -128,6 +132,9 @@ struct Common {
     /// once (RFC 9000 13.2.1), so a delay saves ACK-only packets but slows loss recovery.
     #[arg(long, default_value_t = 0)]
     quiche_ack_delay_ms: u64,
+    /// TCP: thin-stream linear retransmission timeouts (Linux `TCP_THIN_LINEAR_TIMEOUTS`).
+    #[arg(long)]
+    tcp_thin: bool,
     /// Free text copied into the report (e.g. the netem profile).
     #[arg(long, default_value = "")]
     label: String,
@@ -170,6 +177,16 @@ impl Common {
         })
     }
 
+    fn tcp(&self) -> bool {
+        matches!(self.transport, Transport::Tcp | Transport::Tcp2)
+    }
+
+    fn tcp_tune(&self) -> tcp::Tune {
+        tcp::Tune {
+            thin: self.tcp_thin,
+        }
+    }
+
     fn mode(&self) -> Mode {
         if self.mode == "fanout" {
             Mode::Fanout(self.fanout)
@@ -209,6 +226,8 @@ impl Common {
             gns_send_rate_min: (self.transport == Transport::Gns).then_some(self.gns_send_rate_min),
             quiche_ack_delay_ms: (self.transport == Transport::Quiche)
                 .then_some(self.quiche_ack_delay_ms),
+            tcp_cc: self.tcp().then(tcp::congestion_control).flatten(),
+            tcp_thin: self.tcp().then_some(self.tcp_thin),
             label: self.label.clone(),
         }
     }
@@ -283,7 +302,9 @@ async fn server(a: ServerArgs) -> Result<(), Error> {
     let router = Arc::new(Router::new(c.mode(), c.clients));
     let addr = match c.transport {
         Transport::Udp => udp::serve(a.listen, router.clone())?,
-        Transport::Tcp | Transport::Tcp2 => tcp::serve(a.listen, router.clone()).await?,
+        Transport::Tcp | Transport::Tcp2 => {
+            tcp::serve(a.listen, router.clone(), c.tcp_tune()).await?
+        }
         Transport::Quic => quic::serve(a.listen, &router, c.profile == Profile::Best, c.threads())?,
         #[cfg(feature = "quiche")]
         Transport::Quiche => quiche::serve(
@@ -333,6 +354,8 @@ async fn server(a: ServerArgs) -> Result<(), Error> {
         received,
         app_bytes_sent,
         app_bytes_received,
+        delivery: None,
+        reordered: None,
         latency_unreliable: None,
         latency_reliable: None,
     };
@@ -346,6 +369,7 @@ enum Connector {
     Udp,
     Tcp {
         dual: bool,
+        tune: tcp::Tune,
     },
     Quic(quic::Connector),
     #[cfg(feature = "quiche")]
@@ -358,8 +382,14 @@ impl Connector {
     fn new(c: &Common) -> Result<Self, Error> {
         Ok(match c.transport {
             Transport::Udp => Self::Udp,
-            Transport::Tcp => Self::Tcp { dual: false },
-            Transport::Tcp2 => Self::Tcp { dual: true },
+            Transport::Tcp => Self::Tcp {
+                dual: false,
+                tune: c.tcp_tune(),
+            },
+            Transport::Tcp2 => Self::Tcp {
+                dual: true,
+                tune: c.tcp_tune(),
+            },
             Transport::Quic => Self::Quic(quic::Connector::new(c.profile == Profile::Best)?),
             #[cfg(feature = "quiche")]
             Transport::Quiche => Self::Quiche(quiche::Connector::new(
@@ -383,7 +413,7 @@ impl Connector {
     ) -> Result<Arc<dyn Outbound>, Error> {
         Ok(match self {
             Self::Udp => udp::connect(server, rec).await?,
-            Self::Tcp { dual } => tcp::connect(server, id, *dual, rec).await?,
+            Self::Tcp { dual, tune } => tcp::connect(server, id, *dual, rec, *tune).await?,
             Self::Quic(q) => q.connect(server, id, rec).await?,
             #[cfg(feature = "quiche")]
             Self::Quiche(q) => q.connect(server, id, rec).await?,
@@ -427,7 +457,7 @@ async fn client(a: ClientArgs) -> Result<(), Error> {
         started.elapsed(),
         c.warmup
     );
-    let sent = Arc::new(Counters::default());
+    let sent = Arc::new(Sent::default());
     #[allow(clippy::cast_precision_loss)] // client counts stay far below 2^52
     for (id, _, out) in &clients {
         let offset = f64::from(*id) / c.clients.max(1) as f64;
@@ -442,11 +472,19 @@ async fn client(a: ClientArgs) -> Result<(), Error> {
         ));
     }
     tokio::time::sleep(Duration::from_secs(c.warmup)).await;
+    // Messages sent in the last `tail` seconds are not counted for delivery: they may still
+    // be in flight when the window ends.
+    let duration = Duration::from_secs(c.duration);
+    let tail = (duration / 2).min(DELIVERY_TAIL);
+    let counted = duration.saturating_sub(tail);
+    let delivery_from = now_us(epoch);
+    let delivery_cut = delivery_from + u64::try_from(counted.as_micros()).unwrap_or(u64::MAX);
+    phase.set_delivery_window(delivery_from, delivery_cut);
     phase.start_measuring();
     let mut sampler = Sampler::start(c.iface.as_deref());
     let start = Instant::now();
     let start_ms = unix_ms();
-    let end = start + Duration::from_secs(c.duration);
+    let end = start + duration;
     every_second_until(end, || sampler.sample_rss()).await;
     phase.finish();
     let window = start.elapsed().as_secs_f64();
@@ -454,11 +492,21 @@ async fn client(a: ClientArgs) -> Result<(), Error> {
     let resources = sampler.finish();
     let mut hist = [histogram(), histogram()];
     let mut received = Counters::default();
+    let mut delivered = Counters::default();
+    let mut reordered = Counters::default();
     for (_, rec, _) in &clients {
         rec.merge_into(&mut hist);
         received.merge(&rec.received);
+        delivered.merge(&rec.delivered);
+        reordered.merge(&rec.reordered);
     }
-    let (sent, app_bytes_sent) = sent.counts();
+    let delivery = Delivery {
+        window_s: counted.as_secs_f64(),
+        tail_s: tail.as_secs_f64(),
+        sent: sent.for_delivery.counts().0,
+        delivered: delivered.counts().0,
+    };
+    let (sent, app_bytes_sent) = sent.all.counts();
     let (received, app_bytes_received) = received.counts();
     let report = Report {
         run: c.info("client", Some(traffic)),
@@ -470,6 +518,8 @@ async fn client(a: ClientArgs) -> Result<(), Error> {
         received,
         app_bytes_sent,
         app_bytes_received,
+        delivery: Some(delivery),
+        reordered: Some(reordered.counts().0),
         latency_unreliable: Some(Latency::of(&hist[0])),
         latency_reliable: Some(Latency::of(&hist[1])),
     };

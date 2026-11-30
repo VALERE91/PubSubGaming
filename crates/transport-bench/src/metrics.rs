@@ -81,6 +81,8 @@ pub(crate) struct RunInfo {
     pub(crate) gns_poll: Option<String>,
     pub(crate) gns_lanes: Option<u16>,
     pub(crate) gns_send_rate_min: Option<i32>,
+    pub(crate) tcp_cc: Option<String>,
+    pub(crate) tcp_thin: Option<bool>,
     /// quiche: how long an ACK may wait for data to ride on (0 = acknowledge on every pass).
     pub(crate) quiche_ack_delay_ms: Option<u64>,
     pub(crate) label: String,
@@ -99,9 +101,23 @@ pub(crate) struct Report {
     pub(crate) received: Counts,
     pub(crate) app_bytes_sent: u64,
     pub(crate) app_bytes_received: u64,
+    /// Client only: messages sent in the delivery window and how many came back.
+    pub(crate) delivery: Option<Delivery>,
+    /// Client only: messages that arrived after a later one of their channel.
+    pub(crate) reordered: Option<Counts>,
     /// Client only: per channel. RTT in reflector mode, one-way delay in fan-out mode.
     pub(crate) latency_unreliable: Option<Latency>,
     pub(crate) latency_reliable: Option<Latency>,
+}
+
+/// Delivered fraction of the clients' messages: those sent in the first `window_s` seconds of
+/// the measured window, and those of them received before it ended (`tail_s` later at least).
+#[derive(Debug, Serialize)]
+pub(crate) struct Delivery {
+    pub(crate) window_s: f64,
+    pub(crate) tail_s: f64,
+    pub(crate) sent: Counts,
+    pub(crate) delivered: Counts,
 }
 
 /// Where the run happened, for reproducibility.
