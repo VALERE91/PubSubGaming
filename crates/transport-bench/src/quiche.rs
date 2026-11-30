@@ -39,6 +39,11 @@ const MAX_UDP: usize = 1350;
 const APP_BUF: usize = 64 * 1024;
 /// Length of the connection ids the server issues.
 const SERVER_CID_LEN: usize = 16;
+/// Longest an ACK waits for data to ride on, below the 25 ms `max_ack_delay` quiche advertises.
+/// quiche acknowledges on every `send()` call; RFC 9000 13.2.2 (and quinn) wait for two
+/// ack-eliciting packets or the delay, so calling `send()` after every packet would add an
+/// ACK-only packet per message received.
+const ACK_DELAY: Duration = Duration::from_millis(20);
 
 type Error = crate::Error;
 /// A message for connection `.0` of a loop.
@@ -103,7 +108,16 @@ struct Conn {
     rx: BytesMut,
     /// Stream bytes quiche has not accepted yet (flow control).
     tx: std::collections::VecDeque<Bytes>,
+    /// Received something, or has something to send: look at it in this pass.
     dirty: bool,
+    /// Has data or a timer event to send now (an ACK alone can wait).
+    send_now: bool,
+    /// Packets received since the last send, and when their ACK is due.
+    rx_pkts: u32,
+    ack_due: Option<Instant>,
+    /// quiche's next timer, read whenever the connection was processed (the loop's deadline
+    /// is the earliest of these and of the ACKs due, without asking every connection).
+    timeout: Option<Instant>,
 }
 
 /// One socket, its connections, and the loop that drives them.
@@ -158,7 +172,8 @@ impl Endpoint {
                 .conns
                 .iter()
                 .flatten()
-                .filter_map(|c| c.q.timeout_instant())
+                .flat_map(|c| [c.timeout, c.ack_due])
+                .flatten()
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
             tokio::select! {
@@ -175,9 +190,14 @@ impl Endpoint {
                 () = tokio::time::sleep_until(deadline.into()) => {
                     let now = Instant::now();
                     for c in self.conns.iter_mut().flatten() {
-                        if c.q.timeout_instant().is_some_and(|t| t <= now) {
+                        if c.timeout.is_some_and(|t| t <= now) {
                             c.q.on_timeout();
                             c.dirty = true;
+                            c.send_now = true;
+                        }
+                        if c.ack_due.is_some_and(|t| t <= now) {
+                            c.dirty = true;
+                            c.send_now = true;
                         }
                     }
                 }
@@ -253,6 +273,12 @@ impl Endpoint {
             };
             let _ = c.q.recv(pkt, info);
             c.dirty = true;
+            c.rx_pkts += 1;
+            if c.rx_pkts >= 2 || !c.q.is_established() {
+                c.send_now = true;
+            } else if c.ack_due.is_none() {
+                c.ack_due = Some(Instant::now() + ACK_DELAY);
+            }
         }
     }
 
@@ -263,6 +289,10 @@ impl Endpoint {
             rx: BytesMut::new(),
             tx: std::collections::VecDeque::new(),
             dirty: true,
+            send_now: true,
+            rx_pkts: 0,
+            ack_due: None,
+            timeout: None,
         }));
         self.conns.len() - 1
     }
@@ -277,6 +307,7 @@ impl Endpoint {
             Channel::Reliable => c.tx.extend(wire::frame(&msg)),
         }
         c.dirty = true;
+        c.send_now = true;
     }
 
     /// Delivers what the dirty connections received.
@@ -342,6 +373,14 @@ impl Endpoint {
                 continue;
             };
             c.dirty = false;
+            if !c.send_now {
+                // Only received: the ACK waits for data, a second packet or `ack_due`.
+                c.timeout = c.q.timeout_instant();
+                continue;
+            }
+            c.send_now = false;
+            c.rx_pkts = 0;
+            c.ack_due = None;
             if c.q.is_established() {
                 while let Some(front) = c.tx.front_mut() {
                     match c.q.stream_send(STREAM, front, false) {
@@ -355,6 +394,9 @@ impl Endpoint {
                 }
             }
             self.send_packets(idx).await;
+            if let Some(c) = self.conns[idx].as_mut() {
+                c.timeout = c.q.timeout_instant();
+            }
             let closed = self.conns[idx].as_ref().is_some_and(|c| c.q.is_closed());
             if closed {
                 if self.server.is_none() {
