@@ -9,9 +9,10 @@
 //! update goes out as an atomic object update.
 //!
 //! Load-test options: `--view <m>` (player relevancy radius, default 30: how many
-//! neighbours each player sees; Life stays at 40 % of it), `--tick-hz <hz>` (default 30).
+//! neighbours each player sees; Life stays at 40 % of it), `--tick-hz <hz>` (default 30),
+//! `--stamp` (append the send time to every state, 8 bytes, so bots measure staleness).
 //!
-//! Usage: `arena-server --token secret [--objects] [--view m] [--tick-hz hz]
+//! Usage: `arena-server --token secret [--objects] [--stamp] [--view m] [--tick-hz hz]
 //! [--transport quic|gns] [--broker addr] [--cert cert.der]`
 
 use std::collections::{HashMap, VecDeque};
@@ -71,6 +72,8 @@ struct Server {
     feed: TopicAlias,
     /// Objects mode: the player object type.
     object_type: Option<ObjectTypeId>,
+    /// `--stamp`: states carry their send time.
+    stamp: bool,
     /// Player relevancy radius.
     view: f32,
     /// Seconds per tick.
@@ -126,6 +129,7 @@ fn main() {
         inputs: HashMap::new(),
         feed,
         object_type,
+        stamp: arena_3d::flag("--stamp"),
         view,
         #[allow(clippy::cast_possible_truncation)]
         dt: (1.0 / tick_hz) as f32,
@@ -398,7 +402,11 @@ impl Server {
                 moving: p.moving,
                 dead: p.dead_for.is_some(),
             };
-            send(&self.net, objects, &p.topics, &[(STATE, &s.encode())]);
+            let mut state = s.encode();
+            if self.stamp {
+                arena_3d::stamp(&mut state);
+            }
+            send(&self.net, objects, &p.topics, &[(STATE, &state)]);
             let _ = self
                 .net
                 .set_topic_placement(root, placement_r(p.pos, self.view));
