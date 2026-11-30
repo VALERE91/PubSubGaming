@@ -39,11 +39,13 @@ const MAX_UDP: usize = 1350;
 const APP_BUF: usize = 64 * 1024;
 /// Length of the connection ids the server issues.
 const SERVER_CID_LEN: usize = 16;
-/// Longest an ACK waits for data to ride on, below the 25 ms `max_ack_delay` quiche advertises.
-/// quiche acknowledges on every `send()` call; RFC 9000 13.2.2 (and quinn) wait for two
-/// ack-eliciting packets or the delay, so calling `send()` after every packet would add an
-/// ACK-only packet per message received.
-const ACK_DELAY: Duration = Duration::from_millis(20);
+/// quiche acknowledges on every `send()` call and has no ACK delay of its own. With an ACK
+/// delay (`--quiche-ack-delay-ms`), a connection that only received waits for data, a second
+/// packet or the delay before calling `send()`, as RFC 9000 13.2.2 suggests; it must stay below
+/// the 25 ms `max_ack_delay` quiche advertises. quiche hides packet numbers, so a gap cannot
+/// be acknowledged at once (13.2.1, which quinn does): the delay trades loss recovery time for
+/// ACK-only packets. Without it (the default), every pass that received calls `send()`.
+const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 
 type Error = crate::Error;
 /// A message for connection `.0` of a loop.
@@ -126,6 +128,8 @@ struct Endpoint {
     state: UdpSocketState,
     local: SocketAddr,
     max_gso: usize,
+    /// None: acknowledge on every pass that received.
+    ack_delay: Option<Duration>,
     conns: Vec<Option<Conn>>,
     /// Server: connection by destination connection id.
     by_cid: HashMap<ConnectionId<'static>, usize>,
@@ -138,7 +142,11 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(socket: std::net::UdpSocket, best: bool) -> Result<Self, Error> {
+    fn new(socket: std::net::UdpSocket, best: bool, ack_delay_ms: u64) -> Result<Self, Error> {
+        let ack_delay = (ack_delay_ms > 0).then(|| Duration::from_millis(ack_delay_ms));
+        if ack_delay.is_some_and(|d| d >= MAX_ACK_DELAY) {
+            return Err(format!("quiche ACK delay must stay below {MAX_ACK_DELAY:?}").into());
+        }
         socket.set_nonblocking(true)?;
         let state = UdpSocketState::new((&socket).into())?;
         let local = socket.local_addr()?;
@@ -146,6 +154,7 @@ impl Endpoint {
         Ok(Self {
             socket: UdpSocket::from_std(socket)?,
             max_gso,
+            ack_delay,
             state,
             local,
             conns: Vec::new(),
@@ -274,10 +283,11 @@ impl Endpoint {
             let _ = c.q.recv(pkt, info);
             c.dirty = true;
             c.rx_pkts += 1;
-            if c.rx_pkts >= 2 || !c.q.is_established() {
-                c.send_now = true;
-            } else if c.ack_due.is_none() {
-                c.ack_due = Some(Instant::now() + ACK_DELAY);
+            match self.ack_delay {
+                Some(d) if c.rx_pkts < 2 && c.q.is_established() => {
+                    c.ack_due.get_or_insert_with(|| Instant::now() + d);
+                }
+                _ => c.send_now = true,
             }
         }
     }
@@ -488,8 +498,9 @@ pub(crate) fn serve(
     listen: SocketAddr,
     router: &Arc<Router>,
     best: bool,
+    ack_delay_ms: u64,
 ) -> Result<SocketAddr, Error> {
-    let mut ep = Endpoint::new(pubsub_net::udp_socket(listen, 8 << 20)?, best)?;
+    let mut ep = Endpoint::new(pubsub_net::udp_socket(listen, 8 << 20)?, best, ack_delay_ms)?;
     let addr = ep.local;
     let (tx, rx) = mpsc::unbounded_channel();
     ep.server = Some((config(true)?, router.clone(), tx));
@@ -500,11 +511,12 @@ pub(crate) fn serve(
 /// Client side: one socket and loop per client, like every other transport here.
 pub(crate) struct Connector {
     best: bool,
+    ack_delay_ms: u64,
 }
 
 impl Connector {
-    pub(crate) fn new(best: bool) -> Self {
-        Self { best }
+    pub(crate) fn new(best: bool, ack_delay_ms: u64) -> Self {
+        Self { best, ack_delay_ms }
     }
 
     pub(crate) async fn connect(
@@ -516,6 +528,7 @@ impl Connector {
         let mut ep = Endpoint::new(
             pubsub_net::udp_socket(crate::any_addr(server), 1 << 20)?,
             self.best,
+            self.ack_delay_ms,
         )?;
         // Our connection id only has to be unique on our own socket.
         let mut scid = [0u8; 16];
@@ -557,16 +570,16 @@ mod tests {
     use crate::wire::Header;
 
     /// A client's messages on both channels come back from a reflecting server, with and
-    /// without segmentation offload.
+    /// without segmentation offload, with and without an ACK delay.
     #[tokio::test]
     async fn reflects_both_channels() {
-        for best in [true, false] {
+        for (best, ack_ms) in [(true, 0), (false, 0), (true, 20)] {
             let router = Arc::new(Router::new(Mode::Reflect, 1));
-            let addr = serve("127.0.0.1:0".parse().unwrap(), &router, best).unwrap();
+            let addr = serve("127.0.0.1:0".parse().unwrap(), &router, best, ack_ms).unwrap();
             let phase = Arc::new(Phase::default());
             phase.start_measuring();
             let rec = Arc::new(Recorder::new(Instant::now(), phase));
-            let out = Connector::new(best)
+            let out = Connector::new(best, ack_ms)
                 .connect(addr, 0, rec.clone())
                 .await
                 .unwrap();

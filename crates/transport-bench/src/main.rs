@@ -123,6 +123,11 @@ struct Common {
     /// default, 256 KB/s).
     #[arg(long, default_value_t = 0)]
     gns_send_rate_min: i32,
+    /// quiche: how long an ACK may wait for data or a second packet, in ms (0 = acknowledge
+    /// whenever packets arrived, quiche's own behaviour). quiche cannot acknowledge a gap at
+    /// once (RFC 9000 13.2.1), so a delay saves ACK-only packets but slows loss recovery.
+    #[arg(long, default_value_t = 0)]
+    quiche_ack_delay_ms: u64,
     /// Free text copied into the report (e.g. the netem profile).
     #[arg(long, default_value = "")]
     label: String,
@@ -202,6 +207,8 @@ impl Common {
             }),
             gns_lanes: (self.transport == Transport::Gns).then_some(self.gns_lanes),
             gns_send_rate_min: (self.transport == Transport::Gns).then_some(self.gns_send_rate_min),
+            quiche_ack_delay_ms: (self.transport == Transport::Quiche)
+                .then_some(self.quiche_ack_delay_ms),
             label: self.label.clone(),
         }
     }
@@ -279,7 +286,12 @@ async fn server(a: ServerArgs) -> Result<(), Error> {
         Transport::Tcp | Transport::Tcp2 => tcp::serve(a.listen, router.clone()).await?,
         Transport::Quic => quic::serve(a.listen, &router, c.profile == Profile::Best, c.threads())?,
         #[cfg(feature = "quiche")]
-        Transport::Quiche => quiche::serve(a.listen, &router, c.profile == Profile::Best)?,
+        Transport::Quiche => quiche::serve(
+            a.listen,
+            &router,
+            c.profile == Profile::Best,
+            c.quiche_ack_delay_ms,
+        )?,
         #[cfg(not(feature = "quiche"))]
         Transport::Quiche => return Err("built without the quiche feature".into()),
         #[cfg(feature = "gns")]
@@ -350,7 +362,10 @@ impl Connector {
             Transport::Tcp2 => Self::Tcp { dual: true },
             Transport::Quic => Self::Quic(quic::Connector::new(c.profile == Profile::Best)?),
             #[cfg(feature = "quiche")]
-            Transport::Quiche => Self::Quiche(quiche::Connector::new(c.profile == Profile::Best)),
+            Transport::Quiche => Self::Quiche(quiche::Connector::new(
+                c.profile == Profile::Best,
+                c.quiche_ack_delay_ms,
+            )),
             #[cfg(not(feature = "quiche"))]
             Transport::Quiche => return Err("built without the quiche feature".into()),
             #[cfg(feature = "gns")]
