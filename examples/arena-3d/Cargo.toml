@@ -16,6 +16,12 @@ gns = ["pubsub-client/gns"]
 [dependencies]
 pubsub-client = { path = "../../crates/pubsub-client" }
 pubsub-resources = { path = "../../crates/pubsub-resources" }
+# Snapshot-replication baseline (arena-snapshot-server): the broker's transport profile and
+# relevancy engine, so only where replication runs differs.
+pubsub-net = { path = "../../crates/pubsub-net" }
+pubsub-relevancy = { path = "../../crates/pubsub-relevancy" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = "0.14"
 bevy = { version = "0.20", default-features = false, features = ["3d", "ui"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 serde_json = "1"

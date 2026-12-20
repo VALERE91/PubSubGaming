@@ -11,20 +11,27 @@
 //! Usage: `arena-bots [--bots 100] [--duration 60] [--warmup 5] [--out bots.json]
 //!   [--label x] [--endpoints 8] [--transport quic|gns] [--broker addr] [--cert cert.der]
 //!   [--tick-hz 30] [--fire 0.08]` (input rate; chance per tick to fire while engaged)
+//!
+//! `--snapshot addr` plays against `arena-snapshot-server` instead of the broker (pin its
+//! certificate with `--cert snapshot-cert.der`): same bots and report, with the server's
+//! snapshots in place of topics. Staleness then needs `arena-snapshot-server --stamp`.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
 
+use arena_3d::snapshot::{self, Assembler, Event};
 use arena_3d::{
     Input, Obstacle, RANGE, Rng, State, TICK_HZ, TopicKind, Vec2, arena, arg, arg_or,
     client_config, forward, ray, yaw_of,
 };
-use pubsub_client::{Client, ClientEvent, ClientId, Role, TopicAlias, Transport};
+use pubsub_client::{Client, ClientEvent, ClientId, Role, TopicAlias, Transport, quinn};
 use pubsub_resources::{Resources, Sampler, unix_ms};
 use tokio::sync::Semaphore;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
 
 /// Bots engage enemies this close.
@@ -78,7 +85,8 @@ async fn main() {
     let duration = Duration::from_secs(arg_or("--duration", 60));
     let warmup = Duration::from_secs(arg_or("--warmup", 5));
     let endpoints: usize = arg_or("--endpoints", 8);
-    let config = client_config(Role::Player);
+    let snapshot_server: Option<SocketAddr> =
+        arg("--snapshot").map(|a| a.parse().expect("--snapshot addr"));
     let quic: Vec<_> = (0..endpoints.max(1))
         .map(|_| pubsub_client::endpoint(([0, 0, 0, 0], 0).into(), 8 << 20))
         .collect::<Result<_, _>>()
@@ -87,7 +95,31 @@ async fn main() {
     let gate = Arc::new(Semaphore::new(64));
     let t0 = Instant::now();
     let mut connecting = JoinSet::new();
-    for i in 0..bots {
+    let mut snapshot_conns = Vec::new();
+    if let Some(server) = snapshot_server {
+        let path = arg("--cert").unwrap_or_else(|| "snapshot-cert.der".into());
+        let cert = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
+        let config = snapshot::client_config(pubsub_client::CertificateDer::from(cert));
+        let mut tasks = JoinSet::new();
+        for i in 0..bots {
+            let (cfg, endpoint, gate) =
+                (config.clone(), quic[i % quic.len()].clone(), gate.clone());
+            tasks.spawn(async move {
+                let _permit = gate.acquire_owned().await;
+                endpoint
+                    .connect_with(cfg, server, "localhost")?
+                    .await
+                    .map_err(Into::into)
+            });
+        }
+        while let Some(r) = tasks.join_next().await {
+            let r: Result<quinn::Connection, Box<dyn std::error::Error + Send + Sync>> =
+                r.expect("connect task");
+            snapshot_conns.push(r.expect("connecting a bot"));
+        }
+    }
+    let config = client_config(Role::Player);
+    for i in (0..bots).filter(|_| snapshot_server.is_none()) {
         let (cfg, endpoint, gate) = (config.clone(), quic[i % quic.len()].clone(), gate.clone());
         connecting.spawn(async move {
             let _permit = gate.acquire_owned().await;
@@ -97,7 +129,7 @@ async fn main() {
             }
         });
     }
-    let mut clients = Vec::with_capacity(bots);
+    let mut clients = Vec::new();
     while let Some(r) = connecting.join_next().await {
         clients.push(r.expect("connect task").expect("connecting a bot"));
     }
@@ -107,6 +139,9 @@ async fn main() {
     let mut running = JoinSet::new();
     for c in clients {
         running.spawn(play(c, map.clone(), measure_from, end));
+    }
+    for c in snapshot_conns {
+        running.spawn(play_snapshot(c, map.clone(), measure_from, end));
     }
     // Resource window = the measured window.
     tokio::time::sleep_until(measure_from.into()).await;
@@ -154,6 +189,7 @@ fn report(
         "scenario": {
             "bots": bots, "duration_s": duration.as_secs(),
             "transport": arg("--transport").unwrap_or_else(|| "quic".into()),
+            "replication": if arg("--snapshot").is_some() { "snapshot" } else { "pubsub" },
             "label": arg("--label").unwrap_or_default(),
             "tick_hz": arg_or("--tick-hz", TICK_HZ), "arena": arena_3d::ARENA,
             "fire": arg_or("--fire", FIRE),
@@ -254,17 +290,7 @@ async fn play(
     end: Instant,
 ) -> (Stats, Histogram<u64>) {
     let me = c.id();
-    let mut bot = Bot {
-        me,
-        rng: Rng::new(u64::from(me.0).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-        topics: HashMap::new(),
-        input: None,
-        states: HashMap::new(),
-        seq: 0,
-        wander: Vec2::ZERO,
-        wander_until: Instant::now(),
-        fire: arg_or("--fire", FIRE),
-    };
+    let mut bot = new_bot(me);
     let mut stats = Stats::default();
     let mut stale = staleness_histogram();
     let mut tick =
@@ -359,4 +385,128 @@ fn on_event(
         _ => {}
     }
     true
+}
+
+fn new_bot(me: ClientId) -> Bot {
+    Bot {
+        me,
+        rng: Rng::new(u64::from(me.0).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        topics: HashMap::new(),
+        input: None,
+        states: HashMap::new(),
+        seq: 0,
+        wander: Vec2::ZERO,
+        wander_until: Instant::now(),
+        fire: arg_or("--fire", FIRE),
+    }
+}
+
+/// Reads one frame of the reliable stream: the event and its size on the stream.
+async fn read_frame(recv: &mut quinn::RecvStream) -> Option<(Event, u64)> {
+    let mut len = [0u8; 2];
+    recv.read_exact(&mut len).await.ok()?;
+    let mut body = vec![0; usize::from(u16::from_le_bytes(len))];
+    recv.read_exact(&mut body).await.ok()?;
+    Some((Event::parse(&body)?, body.len() as u64 + 2))
+}
+
+async fn read_events(mut recv: quinn::RecvStream, tx: UnboundedSender<(Event, u64)>) {
+    while let Some(e) = read_frame(&mut recv).await {
+        if tx.send(e).is_err() {
+            break;
+        }
+    }
+}
+
+/// [`play`] against `arena-snapshot-server`: inputs carry the snapshot ack, states come from
+/// complete snapshots, shots and kills from the reliable stream.
+async fn play_snapshot(
+    conn: quinn::Connection,
+    map: Arc<[Obstacle]>,
+    measure_from: Instant,
+    end: Instant,
+) -> (Stats, Histogram<u64>) {
+    let mut stats = Stats::default();
+    let mut stale = staleness_histogram();
+    let welcome = match conn.accept_uni().await {
+        Ok(mut recv) => read_frame(&mut recv).await.map(|w| (w, recv)),
+        Err(_) => None,
+    };
+    let Some(((Event::Welcome(me), _), recv)) = welcome else {
+        stats.disconnected = true;
+        return (stats, stale);
+    };
+    let (tx, mut events) = unbounded_channel();
+    tokio::spawn(read_events(recv, tx));
+    let mut bot = new_bot(me);
+    let mut snapshots = Assembler::default();
+    // Health last seen per player: a change counts as one Life message, as on the broker.
+    let mut lives: HashMap<u32, arena_3d::Life> = HashMap::new();
+    let mut tick =
+        tokio::time::interval(Duration::from_secs_f64(1.0 / arg_or("--tick-hz", TICK_HZ)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let deadline = tokio::time::sleep_until(end.into());
+    tokio::pin!(deadline);
+    loop {
+        let measuring = Instant::now() >= measure_from;
+        let mut scratch = Stats::default();
+        let s = if measuring { &mut stats } else { &mut scratch };
+        tokio::select! {
+            () = &mut deadline => break,
+            _ = tick.tick() => {
+                let input = bot.decide(&map, Instant::now());
+                let d = snapshot::input_datagram(&input, snapshots.ack());
+                if conn.send_datagram(d.into()).is_ok() {
+                    s.inputs += 1;
+                }
+                s.ticks += 1;
+                s.visible_sum += bot.states.len().saturating_sub(1) as u64;
+            }
+            d = conn.read_datagram() => {
+                let Ok(d) = d else {
+                    stats.disconnected = true;
+                    break;
+                };
+                s.bytes += d.len() as u64;
+                let Some(h) = snapshots.on_datagram(&d) else { continue };
+                let view = snapshots.view().expect("just completed");
+                let old = std::mem::take(&mut bot.states);
+                for &(id, e) in view {
+                    let id = ClientId(id);
+                    let ack = if id == me { h.ack } else { 0 };
+                    bot.states.insert(id, e.state(h.tick, ack));
+                }
+                s.states += view.len() as u64;
+                let new = bot.states.keys().filter(|k| !old.contains_key(k)).count() as u64;
+                s.discovered += new;
+                s.spawns += new;
+                for &(id, e) in view {
+                    if let Some(l) = e.life
+                        && lives.insert(id, l) != Some(l)
+                    {
+                        s.lives += 1;
+                    }
+                }
+                s.lost += old.keys().filter(|k| !bot.states.contains_key(k)).count() as u64;
+                if measuring && h.stamp != 0 {
+                    let age = arena_3d::unix_us().saturating_sub(h.stamp).max(1);
+                    let _ = stale.record_n(age, view.len() as u64);
+                }
+            }
+            e = events.recv() => {
+                let Some((e, size)) = e else {
+                    stats.disconnected = true;
+                    break;
+                };
+                s.bytes += size;
+                match e {
+                    Event::Shot(..) => s.shots += 1,
+                    Event::Kill(_) => s.feed += 1,
+                    Event::Welcome(_) => {}
+                }
+            }
+        }
+    }
+    conn.close(0u8.into(), b"done");
+    (stats, stale)
 }

@@ -18,6 +18,8 @@
 
 use std::net::SocketAddr;
 
+pub mod snapshot;
+
 pub use bevy::math::Vec2;
 use pubsub_client::{
     CertificateDer, ClientConfig, ClientEvent, ClientId, Message, ObjectField, ObjectType,

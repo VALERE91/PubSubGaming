@@ -58,3 +58,21 @@ target/release/arena-bots --transport gns --broker 10.0.0.1:4434 --bots 300 \
 Options: `--endpoints N` (QUIC sockets the bots share), `--gns-poll-us`, `--iface eth0`
 (interface counters, Linux), `--label`. The game server always connects over QUIC: only the
 players' transport is under test.
+
+## Snapshot baseline
+
+`arena-snapshot-server` runs the same game with classic snapshot replication instead of the
+broker: players connect to it directly over QUIC (same transport profile), and every tick it
+finds each player's relevant players with the broker's relevancy engine and defaults, then
+sends a delta against the last snapshot that player acknowledged (Quake 3 style; see
+`src/snapshot.rs` for the wire format). `--no-delta` sends full snapshots. It prints one JSON
+line every 10 s: simulation and replication time per tick, snapshot bytes per second.
+
+```sh
+target/release/arena-snapshot-server --stamp --cert-out snapshot-cert.der &
+target/release/arena-bots --snapshot 127.0.0.1:4440 --cert snapshot-cert.der \
+    --bots 300 --warmup 10 --duration 60 --out snapshot.json
+```
+
+The report has the same fields as with the broker (`scenario.replication` tells them apart).
+`discovered`/`lost` count players there and topics with the broker.
