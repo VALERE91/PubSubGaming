@@ -11,7 +11,7 @@ use pubsub_proto::{
     ClientId, ClientMessage, ClientSession, Entity, ErrorCode, Event, FrameReader, Message,
     ObjectType, ObjectTypeId, Placement, Position, PositionUpdate, Reliability, Request, RequestId,
     Role, ServerMessage, TopicAlias, TopicInfo, TopicName, TopicStreamReader, WorldPlacement,
-    put_batch_entry, read_batch, read_datagram, varint,
+    XorDecoder, put_batch_entry, read_batch, read_datagram, varint,
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -150,6 +150,8 @@ pub(crate) struct Shared {
     /// Messages that arrived before their topic's discovery (control and data travel on
     /// separate streams), released right after it.
     pub(crate) early: Mutex<HashMap<TopicAlias, Vec<(Instant, Message)>>>,
+    /// Per-topic decoders of the broker's XOR delta, when [`ClientConfig::xor_delta`] is on.
+    pub(crate) xor: Option<Mutex<HashMap<TopicAlias, XorDecoder>>>,
 }
 
 /// How long a message for an undiscovered topic is held; older ones are stale (e.g. sent
@@ -276,6 +278,7 @@ impl Client {
             pending: Mutex::new(HashMap::new()),
             max_payload_len: config.max_payload_len,
             early: Mutex::new(HashMap::new()),
+            xor: config.xor_delta.then(|| Mutex::new(HashMap::new())),
         });
         let (tx, events) = mpsc::channel(config.event_capacity.max(1));
         let client = Self {
@@ -707,7 +710,12 @@ pub(crate) async fn handle_control(
                     object,
                     fields,
                 }) => route(shared, request, Ok(Reply::ObjectCreated { object, fields })),
-                Ok(Event::TopicLost { topic }) => Some(ClientEvent::TopicLost { topic }),
+                Ok(Event::TopicLost { topic }) => {
+                    if let Some(xor) = &shared.xor {
+                        lock(xor).remove(&topic);
+                    }
+                    Some(ClientEvent::TopicLost { topic })
+                }
                 Ok(Event::ClientConnected { client, role }) => {
                     Some(ClientEvent::ClientConnected { client, role })
                 }
@@ -790,10 +798,23 @@ pub(crate) fn deliver_datagram(
     tx: &mpsc::Sender<ClientEvent>,
 ) {
     for msg in read_datagram(d, with_publisher) {
-        let Ok(msg) = msg else {
+        let Ok(mut msg) = msg else {
             debug!("malformed datagram dropped");
             break;
         };
+        if let Some(xor) = &shared.xor {
+            // shortcut: object updates are never delta coded, but one for a topic not yet
+            // discovered is decoded anyway (garbage). PΔ runs arena in plain-topics mode.
+            if !lock(&shared.session)
+                .topic(msg.topic)
+                .is_some_and(|t| t.object)
+            {
+                let Some(p) = lock(xor).entry(msg.topic).or_default().decode(&msg.payload) else {
+                    continue; // base lost: wait for the next keyframe
+                };
+                msg.payload = p;
+            }
+        }
         if let Some(e) = event(shared, msg) {
             let _ = tx.try_send(e);
         }

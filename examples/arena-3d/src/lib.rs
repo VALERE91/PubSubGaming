@@ -648,7 +648,9 @@ pub fn flag(name: &str) -> bool {
 
 /// Client config from the command line: `--transport quic|gns` (default quic), `--broker`
 /// (default `127.0.0.1:4433`; the broker's GNS address with gns), `--cert` (QUIC: the
-/// broker's `--dev-cert-out` file, default `cert.der`), `--token`, `--gns-poll-us`.
+/// broker's `--dev-cert-out` file, default `cert.der`), `--token`, `--gns-poll-us`,
+/// `--xor-delta` (decode the broker's XOR delta: set it when the broker has
+/// `xor_delta_keyframe`).
 ///
 /// # Panics
 /// On invalid arguments, an unreadable certificate, or gns without the `gns` feature.
@@ -681,6 +683,7 @@ pub fn client_config(role: Role) -> ClientConfig {
     if let Some(token) = arg("--token") {
         config = config.with_token(token.into_bytes());
     }
+    config.xor_delta = flag("--xor-delta");
     config
 }
 

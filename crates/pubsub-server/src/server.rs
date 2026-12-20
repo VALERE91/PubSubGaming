@@ -181,7 +181,12 @@ impl Server {
         }
         let state = Arc::new(State {
             limits: config.limits(),
-            shards: Shards::spawn(config.shard_count(), SHARD_INBOX, &metrics),
+            shards: Shards::spawn(
+                config.shard_count(),
+                SHARD_INBOX,
+                config.xor_delta_keyframe,
+                &metrics,
+            ),
             metrics,
             config,
             registry: Mutex::new(Registry::new()),

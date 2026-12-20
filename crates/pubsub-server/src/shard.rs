@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use pubsub_proto::{
-    ClientId, Reliability, Role, ServerMessage, TopicAlias, TopicName, put_batch_entry, read_batch,
+    ClientId, Reliability, Role, ServerMessage, TopicAlias, TopicName, XorEncoder, put_batch_entry,
+    read_batch,
 };
 use tokio::sync::mpsc;
 use tracing::trace;
@@ -74,13 +75,19 @@ pub(crate) struct FieldSpec {
 pub(crate) struct Shards(Vec<mpsc::Sender<ShardCmd>>);
 
 impl Shards {
-    /// Spawns `n` shard tasks with `capacity`-deep inboxes.
-    pub(crate) fn spawn(n: usize, capacity: usize, metrics: &Arc<Metrics>) -> Self {
+    /// Spawns `n` shard tasks with `capacity`-deep inboxes. `xor_keyframe`: see
+    /// [`Config::xor_delta_keyframe`](crate::Config::xor_delta_keyframe).
+    pub(crate) fn spawn(
+        n: usize,
+        capacity: usize,
+        xor_keyframe: Option<u32>,
+        metrics: &Arc<Metrics>,
+    ) -> Self {
         Self(
             (0..n)
                 .map(|_| {
                     let (tx, rx) = mpsc::channel(capacity);
-                    tokio::spawn(run(rx, metrics.clone()));
+                    tokio::spawn(run(rx, xor_keyframe, metrics.clone()));
                     tx
                 })
                 .collect(),
@@ -116,6 +123,8 @@ struct Topic {
     object: Option<Object>,
     /// On a field topic: its object root.
     field_of: Option<TopicAlias>,
+    /// Delta encoder of a plain unreliable topic, when XOR delta is on.
+    xor: Option<XorEncoder>,
 }
 
 #[derive(Debug)]
@@ -138,6 +147,7 @@ impl Topic {
             retained: None,
             object: None,
             field_of: None,
+            xor: None,
         }
     }
 }
@@ -151,11 +161,13 @@ struct Shard {
     /// Object subscriptions changed in this batch of commands: snapshots to send after it, so
     /// a level's fields subscribed together get one snapshot.
     snapshots: Vec<(TopicAlias, Arc<Peer>)>,
+    xor_keyframe: Option<u32>,
 }
 
-async fn run(mut rx: mpsc::Receiver<ShardCmd>, metrics: Arc<Metrics>) {
+async fn run(mut rx: mpsc::Receiver<ShardCmd>, xor_keyframe: Option<u32>, metrics: Arc<Metrics>) {
     let mut shard = Shard {
         metrics,
+        xor_keyframe,
         topics: HashMap::new(),
         by_client: HashMap::new(),
         snapshots: Vec::new(),
@@ -177,9 +189,13 @@ impl Shard {
                 name,
                 reliability,
             } => {
-                self.topics
-                    .entry(topic)
-                    .or_insert_with(|| Topic::new(name, reliability));
+                let xor = self
+                    .xor_keyframe
+                    .filter(|_| reliability == Reliability::Unreliable);
+                self.topics.entry(topic).or_insert_with(|| Topic {
+                    xor: xor.map(|_| XorEncoder::default()),
+                    ..Topic::new(name, reliability)
+                });
             }
             ShardCmd::CreateObject {
                 root,
@@ -222,7 +238,16 @@ impl Shard {
                     self.snapshots.push((root, peer.clone()));
                 } else if let Some((publisher, payload)) = &t.retained
                     && *publisher != peer.id
-                    && peer.send_data(t.reliability, topic, *publisher, payload.clone())
+                    && peer.send_data(
+                        t.reliability,
+                        topic,
+                        *publisher,
+                        // The encoder's last payload is the retained one, as a keyframe.
+                        t.xor
+                            .as_ref()
+                            .and_then(XorEncoder::current_key)
+                            .unwrap_or_else(|| payload.clone()),
+                    )
                 {
                     Metrics::add(&self.metrics.kicks, 1);
                 }
@@ -284,11 +309,16 @@ impl Shard {
             );
             return Metrics::add(&m.dropped, 1);
         }
+        // Encoded once per topic, not per subscriber.
+        let wire = match (&mut t.xor, self.xor_keyframe) {
+            (Some(enc), Some(k)) => enc.encode(payload.clone(), k),
+            _ => payload.clone(),
+        };
         let (mut sent, mut kicks) = (0, 0);
         for (id, peer) in &t.subscribers {
             if *id != from {
                 sent += 1;
-                kicks += u64::from(peer.send_data(t.reliability, topic, from, payload.clone()));
+                kicks += u64::from(peer.send_data(t.reliability, topic, from, wire.clone()));
             }
         }
         Metrics::add(&m.msgs_out, sent);

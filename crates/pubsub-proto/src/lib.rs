@@ -28,6 +28,7 @@ mod positions;
 mod session;
 mod types;
 pub mod varint;
+mod xor_delta;
 
 pub use control::{ClientMessage, ErrorCode, MAX_REASON_LEN, Request, RequestId, ServerMessage};
 pub use datagram::{DatagramReader, DatagramWriter, read_datagram};
@@ -48,6 +49,7 @@ pub use types::{
     ClientId, MAX_TOPIC_LEN, Message, Placement, Position, Reliability, Role, TopicAlias,
     TopicFilter, TopicName, WorldPlacement,
 };
+pub use xor_delta::{XorDecoder, XorEncoder};
 
 /// Protocol version carried in the handshake. Peers with a different version are rejected.
 pub const PROTOCOL_VERSION: u16 = 3;

@@ -68,6 +68,10 @@ pub struct Config {
     /// factor). `topic`: one QUIC stream per topic (objects: per object) and
     /// `gns.topic_lanes` GNS lanes. `connection`: one shared QUIC stream and one GNS lane.
     pub isolation: Isolation,
+    /// Schema-free delta on unreliable topics (experiment condition PΔ): XOR against the
+    /// previous payload, run-length coded, with a keyframe every this many messages. Off when
+    /// unset. Every client must enable `xor_delta` to match.
+    pub xor_delta_keyframe: Option<u32>,
 }
 
 /// Head-of-line blocking scope of reliable data. See [`Config::isolation`].
@@ -159,6 +163,7 @@ impl Default for Config {
             resource_log_ms: 1000,
             gns: None,
             isolation: Isolation::Topic,
+            xor_delta_keyframe: None,
         }
     }
 }

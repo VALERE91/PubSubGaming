@@ -95,6 +95,9 @@ pub struct ClientConfig {
     /// How long the send task waits after a wakeup before draining (zero = yield once), so
     /// several `publish` calls share packets.
     pub send_linger: Duration,
+    /// Decode the broker's XOR delta on unreliable topics. Must match the broker's
+    /// `xor_delta_keyframe` (set there means set here).
+    pub xor_delta: bool,
 }
 
 impl ClientConfig {
@@ -120,6 +123,7 @@ impl ClientConfig {
             idle_timeout: Duration::from_secs(10),
             socket_buffer_bytes: 2 << 20,
             send_linger: Duration::ZERO,
+            xor_delta: false,
         }
     }
 

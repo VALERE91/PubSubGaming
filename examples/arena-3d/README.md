@@ -76,3 +76,15 @@ target/release/arena-bots --snapshot 127.0.0.1:4440 --cert snapshot-cert.der \
 
 The report has the same fields as with the broker (`scenario.replication` tells them apart).
 `discovered`/`lost` count players there and topics with the broker.
+
+### Broker XOR delta (PΔ)
+
+With `xor_delta_keyframe = K` in the broker's config, the broker delta-codes plain
+unreliable topics: it XORs each payload against the previous one on the topic, run-length
+codes it, and sends a keyframe every K messages (`pubsub_proto::XorEncoder`). It knows
+nothing about the payload. Clients decode it with `--xor-delta` (both `arena-server` and
+`arena-bots`: every client must match the broker). A client that loses a datagram drops that
+topic's deltas until the next keyframe. Objects mode is not delta coded.
+
+`payload_bytes` counts decoded payloads; compare conditions with `udp_rx_bytes`, the QUIC
+bytes each bot received.

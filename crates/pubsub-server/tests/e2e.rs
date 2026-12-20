@@ -448,6 +448,34 @@ async fn unreliable_datagrams_and_retained_value() {
     assert_eq!(&player.datagram().await[0].payload[..], b"v2");
 }
 
+/// PΔ: a late subscriber gets the retained value as a keyframe, then deltas against it.
+#[tokio::test]
+async fn xor_delta_on_unreliable_topics() {
+    let b = broker(|c| c.xor_delta_keyframe = Some(30));
+    let mut server = Client::connect(&b, Role::DedicatedServer, TOKEN)
+        .await
+        .unwrap();
+    let mut player = Client::connect(&b, Role::Player, "").await.unwrap();
+    let topic = server.create("state", Reliability::Unreliable, None).await;
+    server.publish_datagram(topic, b"position 0001 yaw 90");
+    server.publish_datagram(topic, b"position 0002 yaw 90");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let client = player.id;
+    server
+        .call(Request::SubscribeClient { client, topic })
+        .await;
+    player.discovered(topic).await;
+    let mut dec = pubsub_proto::XorDecoder::default();
+    let key = player.datagram().await.remove(0).payload;
+    assert_eq!(&dec.decode(&key).unwrap()[..], b"position 0002 yaw 90");
+
+    let next = b"position 0003 yaw 90";
+    server.publish_datagram(topic, next);
+    let delta = player.datagram().await.remove(0).payload;
+    assert!(delta.len() < next.len(), "delta is {} bytes", delta.len());
+    assert_eq!(&dec.decode(&delta).unwrap()[..], next);
+}
+
 #[tokio::test]
 async fn relevancy_discovers_and_loses_world_topic() {
     let b = broker(|_| {});
