@@ -1,0 +1,64 @@
+# Arena research
+
+Measurement code for the arena-3d game from the [YAPS](https://github.com/VALERE91/YAPS) library: the bots that
+measure it, and a snapshot-replication server that runs the same game without the broker,
+as the baseline. The game itself (`arena-server`, `arena-client`, the `arena_3d` crate) is
+in the library; `../build-lib.sh` builds `arena-server` and the broker at the pinned rev.
+
+`arena-snapshot-server` copies `arena-server`'s simulation: keep it in step when the
+library's game rules change.
+
+## Measuring
+
+`arena-bots` runs hundreds of players in one process and writes a JSON report covering the
+measured window (`window_unix_ms`). It contains the bots process's CPU and memory
+(`pubsub-resources`) and, per bot and per second, the states, health, shots and kill-feed
+messages received, the payload bytes and the topic churn. Use the window to cut the
+broker's `resource_log` (see [`../docs/bench-linux.md`](../docs/bench-linux.md)). Run the same command over each
+transport:
+
+```sh
+cargo build --release --features gns
+../bin/arena-server --cert cert.der --token t &
+target/release/arena-bots --cert cert.der --bots 300 --warmup 10 --duration 60 --out quic.json
+target/release/arena-bots --transport gns --broker 10.0.0.1:4434 --bots 300 \
+    --warmup 10 --duration 60 --out gns.json
+```
+
+Options: `--endpoints N` (QUIC sockets the bots share), `--gns-poll-us`, `--iface eth0`
+(interface counters, Linux), `--label`. The game server always connects over QUIC: only the
+players' transport is under test.
+
+## Snapshot baseline
+
+`arena-snapshot-server` runs the same game with classic snapshot replication instead of the
+broker: players connect to it directly over QUIC (same transport profile), and every tick it
+finds each player's relevant players with the broker's relevancy engine and defaults, then
+sends a delta against the last snapshot that player acknowledged (Quake 3 style; see
+`src/snapshot.rs` for the wire format). `--no-delta` sends full snapshots. It prints one JSON
+line every 10 s: simulation and replication time per tick, snapshot bytes per second.
+
+```sh
+target/release/arena-snapshot-server --stamp --cert-out snapshot-cert.der &
+target/release/arena-bots --snapshot 127.0.0.1:4440 --cert snapshot-cert.der \
+    --bots 300 --warmup 10 --duration 60 --out snapshot.json
+```
+
+The report has the same fields as with the broker (`scenario.replication` tells them apart).
+`discovered`/`lost` count players there and topics with the broker.
+
+### Broker XOR delta (PΔ)
+
+With `xor_delta_keyframe = K` in the broker's config, the broker delta-codes plain
+unreliable topics: it XORs each payload against the previous one on the topic, run-length
+codes it, and sends a keyframe every K messages (`pubsub_proto::XorEncoder`). It knows
+nothing about the payload. Clients decode it with `--xor-delta` (both `arena-server` and
+`arena-bots`: every client must match the broker). A client that loses a datagram drops that
+topic's deltas until the next keyframe. Objects mode is not delta coded.
+
+`payload_bytes` counts decoded payloads; compare conditions with `udp_rx_bytes`, the QUIC
+bytes each bot received.
+
+Measure bytes with stamps off: `--stamp` adds 8 B to every broker state but only one per
+snapshot datagram, which biases byte counts against the broker. Measure staleness in
+separate runs.

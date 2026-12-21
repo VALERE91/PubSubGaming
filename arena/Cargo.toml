@@ -1,0 +1,54 @@
+[package]
+name = "arena-research"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Snapshot-replication baseline and measurement bots for the arena-3d game."
+
+# Own workspace, like arena-3d in the library: Bevy's dependency tree stays apart.
+[workspace]
+
+[features]
+# Valve GameNetworkingSockets as an alternative transport (--transport gns).
+gns = ["pubsub-client/gns", "arena-3d/gns"]
+
+[dependencies]
+# The library (YAPS), pinned for reproducible numbers. To update, change the rev here and in
+# arena/Cargo.toml (or ../Cargo.toml), then run cargo update in both workspaces.
+arena-3d = { git = "https://github.com/VALERE91/YAPS.git", rev = "31b2277b719a9ac0201f250e27365b72a992a235" }
+pubsub-client = { git = "https://github.com/VALERE91/YAPS.git", rev = "31b2277b719a9ac0201f250e27365b72a992a235" }
+pubsub-resources = { git = "https://github.com/VALERE91/YAPS.git", rev = "31b2277b719a9ac0201f250e27365b72a992a235" }
+# Snapshot baseline: the broker's transport profile and relevancy engine, so only where
+# replication runs differs.
+pubsub-net = { git = "https://github.com/VALERE91/YAPS.git", rev = "31b2277b719a9ac0201f250e27365b72a992a235" }
+pubsub-relevancy = { git = "https://github.com/VALERE91/YAPS.git", rev = "31b2277b719a9ac0201f250e27365b72a992a235" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde_json = "1"
+# State staleness percentiles in arena-bots (states stamped by arena-server --stamp).
+hdrhistogram = { version = "7.5", default-features = false }
+
+# Bevy is unusably slow unoptimized; keep our code fast to rebuild.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.game-networking-sockets-sys]
+debug = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Bevy systems take Res<T> by value by design.
+needless_pass_by_value = "allow"
+
+# Same patched GameNetworkingSockets as the main workspace (lane header fix, lanes >= 8).
+[patch.crates-io]
+game-networking-sockets-sys = { git = "https://github.com/VALERE91/gns-rs", rev = "b147ce41a4ecffdc41c74a728e7c52233a60cf6c" }

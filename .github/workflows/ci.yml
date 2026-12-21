@@ -23,22 +23,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
-  # quinn-udp's Windows path (USO/URO via WSASendMsg) is only built here.
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.99"
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
-
   # The optional GameNetworkingSockets transport: builds GNS from C++.
   gns:
     runs-on: ubuntu-latest
     env:
-      FEATURES: pubsub-server/gns,pubsub-client/gns,pubsub-loadgen/gns
+      FEATURES: pubsub-loadgen/gns,transport-bench/gns
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler libprotobuf-dev libssl-dev pkg-config libclang-dev
@@ -72,14 +61,3 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
-
-  fuzz:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fuzz
-      - run: cargo install cargo-fuzz --locked
-      - run: cargo +nightly fuzz run decode -- -max_total_time=60
