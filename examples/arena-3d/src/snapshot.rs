@@ -55,7 +55,7 @@ impl Ent {
     #[must_use]
     pub fn new(pos: Vec2, yaw: f32, moving: bool, dead: bool, life: Option<Life>) -> Self {
         Self {
-            pos,
+            pos: crate::quantize_pos(pos),
             yaw: crate::yaw_u16(yaw),
             flags: u8::from(moving) | u8::from(dead) << 1,
             life,
@@ -146,8 +146,7 @@ fn record(out: &mut Vec<u8>, id: u32, old: Option<&Ent>, new: Option<&Ent>, spaw
     out.extend_from_slice(&id.to_le_bytes());
     out.push(mask);
     if mask & POS != 0 {
-        out.extend_from_slice(&n.pos.x.to_le_bytes());
-        out.extend_from_slice(&n.pos.y.to_le_bytes());
+        crate::put_pos(out, n.pos);
     }
     if mask & YAW != 0 {
         out.extend_from_slice(&n.yaw.to_le_bytes());
@@ -271,8 +270,7 @@ fn apply(view: &mut View, spawns: &mut HashMap<u32, Spawn>, body: &[u8]) -> Opti
         };
         let e = &mut view[k].1;
         if mask & POS != 0 {
-            let p = take(&mut at, 8)?;
-            e.pos = Vec2::new(crate::f32_at(p, 0)?, crate::f32_at(p, 4)?);
+            e.pos = crate::pos_at(take(&mut at, 4)?, 0)?;
         }
         if mask & YAW != 0 {
             e.yaw = u16::from_le_bytes(take(&mut at, 2)?.try_into().ok()?);

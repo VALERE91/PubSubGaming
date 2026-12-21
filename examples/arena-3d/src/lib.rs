@@ -328,6 +328,29 @@ fn u16_yaw(q: u16) -> f32 {
     f32::from(q) / 65536.0 * std::f32::consts::TAU
 }
 
+/// A position as two u16 over the arena (1.5 mm steps), so successive states share more bytes.
+pub(crate) fn put_pos(b: &mut Vec<u8>, p: Vec2) {
+    for v in [p.x, p.y] {
+        // In range after the clamp; rounding is the quantization.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let q = ((v / ARENA + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        b.extend_from_slice(&q.to_le_bytes());
+    }
+}
+
+/// Decodes [`put_pos`].
+pub(crate) fn pos_at(b: &[u8], at: usize) -> Option<Vec2> {
+    let v = |at| Some(f32::from(u16::from_le_bytes(rd(b, at)?)) / 65535.0 * ARENA - ARENA / 2.0);
+    Some(Vec2::new(v(at)?, v(at + 2)?))
+}
+
+/// `p` as it comes back from [`put_pos`].
+pub(crate) fn quantize_pos(p: Vec2) -> Vec2 {
+    let mut b = Vec::with_capacity(4);
+    put_pos(&mut b, p);
+    pos_at(&b, 0).unwrap_or(p)
+}
+
 fn rd<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
     b.get(at..at + N)?.try_into().ok()
 }
@@ -400,14 +423,13 @@ pub struct State {
 }
 
 impl State {
-    /// 19 bytes.
+    /// 15 bytes. The position comes back quantized ([`put_pos`]).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(19);
+        let mut b = Vec::with_capacity(15);
         b.extend_from_slice(&self.tick.to_le_bytes());
         b.extend_from_slice(&self.ack.to_le_bytes());
-        b.extend_from_slice(&self.pos.x.to_le_bytes());
-        b.extend_from_slice(&self.pos.y.to_le_bytes());
+        put_pos(&mut b, self.pos);
         b.extend_from_slice(&yaw_u16(self.yaw).to_le_bytes());
         b.push(u8::from(self.moving) | u8::from(self.dead) << 1);
         b
@@ -416,12 +438,12 @@ impl State {
     /// Decodes [`State::encode`].
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Self> {
-        let flags = *b.get(18)?;
+        let flags = *b.get(14)?;
         Some(Self {
             tick: u32::from_le_bytes(rd(b, 0)?),
             ack: u32::from_le_bytes(rd(b, 4)?),
-            pos: Vec2::new(f32_at(b, 8)?, f32_at(b, 12)?),
-            yaw: u16_yaw(u16::from_le_bytes(rd(b, 16)?)),
+            pos: pos_at(b, 8)?,
+            yaw: u16_yaw(u16::from_le_bytes(rd(b, 12)?)),
             moving: flags & 1 != 0,
             dead: flags & 2 != 0,
         })
@@ -446,7 +468,7 @@ pub fn stamp(state: &mut Vec<u8>) {
 /// The send time [`stamp`] appended to a state, if any.
 #[must_use]
 pub fn stamp_of(state: &[u8]) -> Option<u64> {
-    Some(u64::from_le_bytes(state.get(19..27)?.try_into().ok()?))
+    Some(u64::from_le_bytes(state.get(15..23)?.try_into().ok()?))
 }
 
 /// Who a player is, retained on the root topic.
@@ -733,12 +755,14 @@ mod tests {
         let s = State {
             tick: 9,
             ack: 7,
-            pos: Vec2::new(3.0, -4.0),
+            pos: quantize_pos(Vec2::new(3.0, -4.0)),
             yaw: 0.0,
             moving: true,
             dead: true,
         };
         assert_eq!(State::decode(&s.encode()), Some(s));
+        assert!(s.pos.distance(Vec2::new(3.0, -4.0)) < 2e-3);
+        assert_eq!(quantize_pos(Vec2::splat(ARENA)), Vec2::splat(ARENA / 2.0));
         let l = Life {
             hp: 80,
             kills: 3,
@@ -757,7 +781,7 @@ mod tests {
             name: "bot 4".into(),
         };
         assert_eq!(Spawn::decode(&sp.encode()), Some(sp));
-        assert_eq!(State::decode(&[0; 18]), None);
+        assert_eq!(State::decode(&[0; 14]), None);
         let mut stamped = s.encode();
         assert_eq!(stamp_of(&stamped), None);
         let before = unix_us();
