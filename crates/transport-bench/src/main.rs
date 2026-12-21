@@ -44,6 +44,8 @@ use crate::metrics::{
 /// At most this much of the measured window's end is left out of the delivery count, so that
 /// the messages counted have time to arrive.
 const DELIVERY_TAIL: Duration = Duration::from_secs(3);
+/// Seconds past a client's whole run that the server still waits for it to connect.
+const CONNECT_GRACE: u64 = 30;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -322,7 +324,18 @@ async fn server(a: ServerArgs) -> Result<(), Error> {
     };
     // Scripts wait for this line.
     eprintln!("READY {addr}");
+    // Without a deadline, a client whose hello never arrives (ge5/tcpt once) leaves the
+    // server waiting forever after the client has finished and exited.
+    let deadline = Instant::now() + Duration::from_secs(c.warmup + c.duration + CONNECT_GRACE);
     while router.connected() < c.clients {
+        if Instant::now() > deadline {
+            return Err(format!(
+                "only {} of {} clients connected",
+                router.connected(),
+                c.clients
+            )
+            .into());
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     eprintln!(
