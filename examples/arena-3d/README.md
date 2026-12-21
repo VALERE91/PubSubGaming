@@ -22,7 +22,7 @@ placed in the world; the server moves it once per tick and every child follows.
 | Topic | Channel | Placement | Payload |
 |---|---|---|---|
 | `P{id}` | reliable, retained | world, radius 30 m | hue, name |
-| `P{id}/T` | unreliable, 30 Hz | inherits | tick, last input, position, yaw, flags (19 B) |
+| `P{id}/T` | unreliable, 30 Hz | inherits | tick, last input, position (2 × u16), yaw, flags (15 B) |
 | `P{id}/Life` | reliable, retained | inherits, radius 12 m (level of detail) | hp, kills, deaths |
 | `P{id}/Shot` | reliable | inherits | tracer |
 | `input/{id}` | unreliable, 30 Hz | none, subscribed by the server for the player | input (9 B) |
