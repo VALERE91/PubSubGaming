@@ -11,7 +11,8 @@
 # Environment: WARMUP (s, 5), DURATION (s, 20), XOR_K (30), STAMP=1 (states carry their send
 # time, for staleness; bias bytes against P, see README), BIN (pubsub-server and arena-server,
 # default ../bin from build-lib.sh), ARENA_BIN (arena-bots and arena-snapshot-server, default
-# arena/target/release), PIN_BROKER / PIN_SERVERS / PIN_BOTS (taskset CPU lists, Linux).
+# arena/target/release), BROKER_TOML (extra broker.toml lines, e.g. "worker_threads = 1"),
+# PIN_BROKER / PIN_SERVERS / PIN_BOTS (taskset CPU lists, Linux).
 #
 # Writes bots-<s>.json per session, the processes' logs, and summary.json: CPU seconds of the
 # broker and of all game servers over the measured window, and per-bot means of the bots'
@@ -70,6 +71,7 @@ P | PD)
         echo 'listen = "127.0.0.1:4433"'
         echo 'server_tokens = ["t"]'
         [[ $cond == PD ]] && echo "xor_delta_keyframe = ${XOR_K:-30}"
+        if [[ -n ${BROKER_TOML:-} ]]; then printf "%b\n" "$BROKER_TOML"; fi
     } >broker.toml
     xor=""
     [[ $cond == PD ]] && xor=--xor-delta
