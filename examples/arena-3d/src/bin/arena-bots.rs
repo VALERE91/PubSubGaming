@@ -55,6 +55,8 @@ struct Stats {
     bytes: u64,
     /// UDP bytes received in the window (QUIC only): wire cost, whatever the payload coding.
     udp_rx: u64,
+    /// UDP datagrams received in the window (QUIC only).
+    udp_rx_packets: u64,
     inputs: u64,
     discovered: u64,
     lost: u64,
@@ -73,6 +75,7 @@ impl Stats {
         self.spawns += o.spawns;
         self.bytes += o.bytes;
         self.udp_rx += o.udp_rx;
+        self.udp_rx_packets += o.udp_rx_packets;
         self.inputs += o.inputs;
         self.discovered += o.discovered;
         self.lost += o.lost;
@@ -203,6 +206,7 @@ fn report(
             "shots": per_bot_s(t.shots), "feed": per_bot_s(t.feed),
             "spawns": per_bot_s(t.spawns), "payload_bytes": per_bot_s(t.bytes),
             "udp_rx_bytes": per_bot_s(t.udp_rx),
+            "udp_rx_packets": per_bot_s(t.udp_rx_packets),
             "inputs_sent": per_bot_s(t.inputs),
             "discovered": per_bot_s(t.discovered), "lost": per_bot_s(t.lost),
         },
@@ -302,7 +306,10 @@ async fn play(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = tokio::time::sleep_until(end.into());
     tokio::pin!(deadline);
-    let udp_rx = |c: &Client| c.stats().map_or(0, |s| s.udp_rx.bytes);
+    let udp_rx = |c: &Client| {
+        c.stats()
+            .map_or((0, 0), |s| (s.udp_rx.bytes, s.udp_rx.datagrams))
+    };
     let mut rx0 = None;
     loop {
         let measuring = Instant::now() >= measure_from;
@@ -336,7 +343,10 @@ async fn play(
             }
         }
     }
-    stats.udp_rx = rx0.map_or(0, |r| udp_rx(&c) - r);
+    if let Some((b, d)) = rx0 {
+        let (b1, d1) = udp_rx(&c);
+        (stats.udp_rx, stats.udp_rx_packets) = (b1 - b, d1 - d);
+    }
     c.close();
     (stats, stale)
 }
@@ -461,7 +471,7 @@ async fn play_snapshot(
     loop {
         let measuring = Instant::now() >= measure_from;
         if measuring && rx0.is_none() {
-            rx0 = Some(conn.stats().udp_rx.bytes);
+            rx0 = Some(conn.stats().udp_rx);
         }
         let mut scratch = Stats::default();
         let s = if measuring { &mut stats } else { &mut scratch };
@@ -521,7 +531,10 @@ async fn play_snapshot(
             }
         }
     }
-    stats.udp_rx = rx0.map_or(0, |r| conn.stats().udp_rx.bytes - r);
+    if let Some(r) = rx0 {
+        let now = conn.stats().udp_rx;
+        (stats.udp_rx, stats.udp_rx_packets) = (now.bytes - r.bytes, now.datagrams - r.datagrams);
+    }
     conn.close(0u8.into(), b"done");
     (stats, stale)
 }
