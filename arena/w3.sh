@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# W3: K concurrent arena sessions of N players each, one condition per run.
+#
+#   S   K arena-snapshot-servers (delta), the bots of session s talk to server s
+#   S0  as S with --no-delta
+#   P   one broker + K arena-servers (--sessions K --session s, one broker world each)
+#   PD  as P with the broker's XOR delta (keyframe every XOR_K messages)
+#
+# Usage: arena/w3.sh <S|S0|P|PD> <sessions> [players per session, 50] [out dir]
+#
+# Environment: WARMUP (s, 5), DURATION (s, 20), XOR_K (30), STAMP=1 (states carry their send
+# time, for staleness; bias bytes against P, see README), BIN (pubsub-server and arena-server,
+# default ../bin from build-lib.sh), ARENA_BIN (arena-bots and arena-snapshot-server, default
+# arena/target/release), PIN_BROKER / PIN_SERVERS / PIN_BOTS (taskset CPU lists, Linux).
+#
+# Writes bots-<s>.json per session, the processes' logs, and summary.json: CPU seconds of the
+# broker and of all game servers over the measured window, and per-bot means of the bots'
+# reports. Bots' own CPU is not part of the condition's cost.
+# Unquoted optional flags below vanish when empty instead of passing "".
+# shellcheck disable=SC2086
+set -euo pipefail
+
+cond=${1:?condition S, S0, P or PD}
+k=${2:?session count}
+n=${3:-50}
+here=$(cd "$(dirname "$0")" && pwd)
+out=${4:-$here/../results/w3/$cond-k$k-$(date +%Y%m%d-%H%M%S)}
+warmup=${WARMUP:-5}
+duration=${DURATION:-20}
+bin=${BIN:-$here/../bin}
+arena_bin=${ARENA_BIN:-$here/target/release}
+stamp=${STAMP:+--stamp}
+mkdir -p "$out"
+cd "$out"
+
+pids=()
+cleanup() { for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }
+trap cleanup EXIT
+
+# Runs a command pinned to a CPU list when taskset exists and the list is set. Call it in
+# the background only: it execs, so $! is the command itself (whose CPU time we read).
+pin() {
+    local cpus=$1
+    shift
+    if [[ -n $cpus ]] && command -v taskset >/dev/null; then exec taskset -c "$cpus" "$@"; else exec "$@"; fi
+}
+
+# CPU seconds (user + system) a process has used so far.
+cpu_s() {
+    if [[ -r /proc/$1/stat ]]; then
+        # Fields after the ")" of the command name: utime and stime are the 12th and 13th.
+        awk -v hz="$(getconf CLK_TCK)" '{ sub(/.*\) /, ""); print ($12 + $13) / hz }' "/proc/$1/stat"
+    else
+        # macOS: [[hh:]mm:]ss.cc
+        ps -o time= -p "$1" | awk -F: '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; print s }'
+    fi
+}
+
+now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
+calc() { awk "BEGIN { print $1 }"; }
+
+wait_for() { for _ in $(seq 100); do [[ -s $1 ]] && return; sleep 0.1; done; echo "no $1" >&2; exit 1; }
+
+broker=""
+servers=()
+bot_args=()
+case $cond in
+P | PD)
+    {
+        echo 'listen = "127.0.0.1:4433"'
+        echo 'server_tokens = ["t"]'
+        [[ $cond == PD ]] && echo "xor_delta_keyframe = ${XOR_K:-30}"
+    } >broker.toml
+    xor=""
+    [[ $cond == PD ]] && xor=--xor-delta
+    pin "${PIN_BROKER:-}" "$bin/pubsub-server" --config broker.toml --dev --dev-cert-out cert.der \
+        >broker.log 2>&1 &
+    broker=$!
+    pids+=("$broker")
+    wait_for cert.der
+    for ((s = 0; s < k; s++)); do
+        pin "${PIN_SERVERS:-}" "$bin/arena-server" --token t --cert cert.der \
+            --sessions "$k" --session "$s" ${stamp} ${xor} >"server-$s.log" 2>&1 &
+        servers+=($!)
+        pids+=($!)
+    done
+    sleep 1
+    for ((s = 0; s < k; s++)); do bot_args[s]="--cert cert.der ${xor}"; done
+    ;;
+S | S0)
+    nodelta=""
+    [[ $cond == S0 ]] && nodelta=--no-delta
+    for ((s = 0; s < k; s++)); do
+        pin "${PIN_SERVERS:-}" "$arena_bin/arena-snapshot-server" \
+            --listen "127.0.0.1:$((4440 + s))" --cert-out "snap-$s.der" ${stamp} ${nodelta} \
+            >"server-$s.log" 2>&1 &
+        servers+=($!)
+        pids+=($!)
+        wait_for "snap-$s.der"
+        bot_args[s]="--snapshot 127.0.0.1:$((4440 + s)) --cert snap-$s.der"
+    done
+    ;;
+*)
+    echo "unknown condition $cond (S, S0, P or PD)" >&2
+    exit 2
+    ;;
+esac
+
+bots=()
+for ((s = 0; s < k; s++)); do
+    pin "${PIN_BOTS:-}" "$arena_bin/arena-bots" ${bot_args[s]} --bots "$n" \
+        --warmup "$warmup" --duration "$duration" --label "w3-$cond-k$k-s$s" \
+        --out "bots-$s.json" 2>"bots-$s.err" &
+    bots+=($!)
+done
+
+# The bots measure from the end of their warmup; sample the servers' CPU at the same edges.
+sleep "$warmup"
+t0=$(now)
+b0=0
+[[ -n $broker ]] && b0=$(cpu_s "$broker")
+s0=0
+for p in "${servers[@]}"; do s0=$(calc "$s0 + $(cpu_s "$p")"); done
+for p in "${bots[@]}"; do wait "$p"; done
+t1=$(now)
+b1=0
+[[ -n $broker ]] && b1=$(cpu_s "$broker")
+s1=0
+for p in "${servers[@]}"; do s1=$(calc "$s1 + $(cpu_s "$p")"); done
+
+jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
+    --argjson window "$(calc "$t1 - $t0")" \
+    --argjson broker "$(calc "$b1 - $b0")" --argjson servers "$(calc "$s1 - $s0")" '
+    def mean(f): (map(f) | add) / length;
+    {
+      condition: $cond, sessions: $k, players_per_session: $n, window_s: $window,
+      cpu_s: { broker: $broker, servers: $servers, total: ($broker + $servers) },
+      cores: (($broker + $servers) / $window),
+      per_bot_per_s: {
+        udp_rx_bytes: mean(.per_bot_per_s.udp_rx_bytes),
+        udp_rx_packets: mean(.per_bot_per_s.udp_rx_packets),
+        states: mean(.per_bot_per_s.states),
+        feed: mean(.per_bot_per_s.feed)
+      },
+      mean_visible_players: mean(.mean_visible_players),
+      disconnects: (map(.disconnects) | add)
+    }' bots-*.json >summary.json
+cat summary.json

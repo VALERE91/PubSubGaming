@@ -47,6 +47,24 @@ target/release/arena-bots --snapshot 127.0.0.1:4440 --cert snapshot-cert.der \
 The report has the same fields as with the broker (`scenario.replication` tells them apart).
 `discovered`/`lost` count players there and topics with the broker.
 
+## Several sessions (W3)
+
+`w3.sh` runs K concurrent sessions of N players under one condition and measures the CPU
+the condition costs: one broker and K `arena-server`s (P, PD), or K `arena-snapshot-server`s
+(S, S0). Each session's bots are a separate `arena-bots` process.
+
+```sh
+cargo build --release                  # arena-bots, arena-snapshot-server
+../build-lib.sh                        # ../bin/pubsub-server, ../bin/arena-server
+WARMUP=5 DURATION=20 ./w3.sh P 4 50    # condition, sessions, players per session
+```
+
+With the broker, server s runs `--sessions K --session s`: it takes the players whose
+client id is s modulo K and places them in broker world s, so relevancy never crosses
+sessions while one broker serves them all. `summary.json` has the broker's and the game
+servers' CPU seconds over the measured window and per-bot means of the bot reports. Pin
+processes on Linux with `PIN_BROKER`, `PIN_SERVERS`, `PIN_BOTS` (taskset CPU lists).
+
 ### Broker XOR delta (PΔ)
 
 With `xor_delta_keyframe = K` in the broker's config, the broker delta-codes plain
