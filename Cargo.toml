@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["fuzz", "examples/bevy-demo"]
+exclude = ["arena"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,12 +12,12 @@ publish = false
 
 # Dependencies are declared here once and pulled into crates with `dep.workspace = true`.
 [workspace.dependencies]
-pubsub-proto = { path = "crates/pubsub-proto" }
-pubsub-relevancy = { path = "crates/pubsub-relevancy" }
-pubsub-net = { path = "crates/pubsub-net" }
-pubsub-client = { path = "crates/pubsub-client" }
-pubsub-server = { path = "crates/pubsub-server" }
-pubsub-resources = { path = "crates/pubsub-resources" }
+# The library, pinned for reproducible numbers. shortcut: a local file URL until the library
+# is on GitHub; then replace LIB with its https URL (same rev) here and in arena/Cargo.toml.
+pubsub-net = { git = "file:///Users/vplantevin/Projects/pubsub-broker", rev = "d0d1d4d464ad3c13675d1b9bc8f1a8658f2c08b6" }
+pubsub-client = { git = "file:///Users/vplantevin/Projects/pubsub-broker", rev = "d0d1d4d464ad3c13675d1b9bc8f1a8658f2c08b6" }
+pubsub-server = { git = "file:///Users/vplantevin/Projects/pubsub-broker", rev = "d0d1d4d464ad3c13675d1b9bc8f1a8658f2c08b6" }
+pubsub-resources = { git = "file:///Users/vplantevin/Projects/pubsub-broker", rev = "d0d1d4d464ad3c13675d1b9bc8f1a8658f2c08b6" }
 bytes = "1.12"
 thiserror = "2.0"
 proptest = { version = "1.12", default-features = false, features = ["std"] }

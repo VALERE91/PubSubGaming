@@ -24,3 +24,8 @@ target/
 .DS_Store
 ._*
 Thumbs.db
+
+# Library binaries built by build-lib.sh
+/bin/
+/.crates.toml
+/.crates2.json
