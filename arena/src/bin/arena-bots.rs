@@ -10,7 +10,8 @@
 //!
 //! Usage: `arena-bots [--bots 100] [--duration 60] [--warmup 5] [--out bots.json]
 //!   [--label x] [--endpoints 8] [--transport quic|gns] [--broker addr] [--cert cert.der]
-//!   [--tick-hz 30] [--fire 0.08]` (input rate; chance per tick to fire while engaged)
+//!   [--tick-hz 30] [--fire 0.08] [--state-bytes 0]` (input rate; chance per tick to fire
+//!   while engaged; the server's `--state-bytes`, to find the stamp after the extra state)
 //!
 //! `--snapshot addr` plays against `arena-snapshot-server` instead of the broker (pin its
 //! certificate with `--cert snapshot-cert.der`): same bots and report, with the server's
@@ -62,6 +63,8 @@ struct Stats {
     lost: u64,
     /// Sum over ticks of the number of other players visible, for the mean.
     visible_sum: u64,
+    /// Same for NPCs.
+    visible_npc_sum: u64,
     ticks: u64,
     disconnected: bool,
 }
@@ -80,6 +83,7 @@ impl Stats {
         self.discovered += o.discovered;
         self.lost += o.lost;
         self.visible_sum += o.visible_sum;
+        self.visible_npc_sum += o.visible_npc_sum;
         self.ticks += o.ticks;
         self.disconnected |= o.disconnected;
     }
@@ -191,6 +195,7 @@ fn report(
 ) {
     let per_bot_s = |v: u64| v as f64 / bots.max(1) as f64 / duration.as_secs_f64().max(1e-9);
     let visible = t.visible_sum as f64 / t.ticks.max(1) as f64;
+    let visible_npcs = t.visible_npc_sum as f64 / t.ticks.max(1) as f64;
     let v = serde_json::json!({
         "scenario": {
             "bots": bots, "duration_s": duration.as_secs(),
@@ -211,6 +216,7 @@ fn report(
             "discovered": per_bot_s(t.discovered), "lost": per_bot_s(t.lost),
         },
         "mean_visible_players": visible,
+        "mean_visible_npcs": visible_npcs,
         // Server publish to bot receipt, ms (empty unless the server ran with --stamp).
         "state_staleness_ms": (!stale.is_empty()).then(|| {
             let q = |x: f64| stale.value_at_quantile(x) as f64 / 1000.0;
@@ -241,9 +247,21 @@ struct Bot {
     wander_until: Instant,
     /// Chance per tick to fire while engaged.
     fire: f32,
+    /// Bytes of extra state after each state (`--state-bytes`, as given to the server).
+    extra: usize,
 }
 
 impl Bot {
+    fn count_visible(&self, s: &mut Stats) {
+        let npcs = self
+            .states
+            .keys()
+            .filter(|&&id| arena_3d::is_npc(id))
+            .count();
+        s.visible_sum += self.states.len().saturating_sub(1 + npcs) as u64;
+        s.visible_npc_sum += npcs as u64;
+    }
+
     fn decide(&mut self, map: &[Obstacle], now: Instant) -> Input {
         self.seq += 1;
         let Some(me) = self.states.get(&self.me).copied() else {
@@ -328,7 +346,7 @@ async fn play(
                 }
                 if measuring {
                     stats.ticks += 1;
-                    stats.visible_sum += bot.states.len().saturating_sub(1) as u64;
+                    bot.count_visible(&mut stats);
                 }
             }
             e = c.next_event() => {
@@ -384,7 +402,9 @@ fn on_event(
             match bot.topics.get(&m.topic) {
                 Some(TopicKind::State(id)) => {
                     s.states += 1;
-                    if let (Some(h), Some(sent)) = (stale, arena_3d::stamp_of(&m.payload)) {
+                    if let (Some(h), Some(sent)) =
+                        (stale, arena_3d::stamp_of(&m.payload, bot.extra))
+                    {
                         let _ = h.record(arena_3d::unix_us().saturating_sub(sent).max(1));
                     }
                     if let Some(st) = State::decode(&m.payload) {
@@ -418,6 +438,7 @@ fn new_bot(me: ClientId) -> Bot {
         wander: Vec2::ZERO,
         wander_until: Instant::now(),
         fire: arg_or("--fire", FIRE),
+        extra: arg_or("--state-bytes", 0),
     }
 }
 
@@ -484,7 +505,7 @@ async fn play_snapshot(
                     s.inputs += 1;
                 }
                 s.ticks += 1;
-                s.visible_sum += bot.states.len().saturating_sub(1) as u64;
+                bot.count_visible(s);
             }
             d = conn.read_datagram() => {
                 let Ok(d) = d else {

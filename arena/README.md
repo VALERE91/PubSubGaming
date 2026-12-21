@@ -62,8 +62,24 @@ WARMUP=5 DURATION=20 ./w3.sh P 4 50    # condition, sessions, players per sessio
 With the broker, server s runs `--sessions K --session s`: it takes the players whose
 client id is s modulo K and places them in broker world s, so relevancy never crosses
 sessions while one broker serves them all. `summary.json` has the broker's and the game
-servers' CPU seconds over the measured window and per-bot means of the bot reports. Pin
-processes on Linux with `PIN_BROKER`, `PIN_SERVERS`, `PIN_BOTS` (taskset CPU lists).
+servers' CPU seconds over the measured window, per-bot means of the bot reports, and the
+game servers' mean simulation and replication time per tick (`frame_us`, from their 2 s
+reports inside the window). Pin processes on Linux with `PIN_BROKER`, `PIN_SERVERS`,
+`PIN_BOTS` (taskset CPU lists).
+
+Fix the thread counts for comparable runs: the broker's with `BROKER_TOML` (extra
+`broker.toml` lines), the snapshot servers' with `SNAP_ARGS="--io-threads 1"`. The broker's
+default (4 workers + 2 I/O threads) cost 2.2x the CPU of 1 + 1 at 8 sessions on a laptop.
+
+The heavier, AA-like game: `GAME_ARGS="--npcs 200 --state-bytes 64"` goes to every game
+server and bot. Both servers then run the same NPC AI (`arena_3d::Brain`) and the same extra
+state changes (`arena_3d::Extra`); the snapshot server sends the extra state as a per-chunk
+delta field, the broker forwards it whole in each state (PΔ: XOR delta).
+
+```sh
+BROKER_TOML="worker_threads = 1\nio_threads = 1" SNAP_ARGS="--io-threads 1" \
+  GAME_ARGS="--npcs 200 --state-bytes 64" STAMP=1 ./w3.sh PD 4 50
+```
 
 ### Broker XOR delta (PΔ)
 

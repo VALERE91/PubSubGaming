@@ -5,11 +5,17 @@
 //! hysteresis 1.1), encodes them as a delta against the last view that client acknowledged,
 //! and sends datagrams ([`arena_3d::snapshot`]). Shots and kills go on a reliable stream.
 //!
-//! Every 10 s it prints one JSON line: players, mean simulation and replication time per
-//! tick, snapshot bytes per second, datagrams sent and refused.
+//! `--npcs M` and `--state-bytes B` add server-driven NPCs and extra per-entity state, as in
+//! `arena-server` (same AI and changes, from `arena_3d`); NPCs are entities of the
+//! snapshots, the extra state a per-chunk delta field.
+//!
+//! Every `--report-s` seconds (default 10) it prints one JSON line: players, NPCs, mean
+//! simulation and replication time per tick, snapshot bytes per second, datagrams sent and
+//! refused.
 //!
 //! Usage: `arena-snapshot-server [--listen 0.0.0.0:4440] [--cert-out cert.der]
-//! [--no-delta] [--stamp] [--view m] [--tick-hz hz] [--io-threads 2]`
+//! [--no-delta] [--stamp] [--view m] [--tick-hz hz] [--io-threads 2] [--npcs M]
+//! [--state-bytes B] [--report-s 10]`
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -18,8 +24,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use arena_3d::{
-    COOLDOWN, DAMAGE, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, Spawn, TICK_HZ, Vec2,
-    arena, arg, arg_or, flag, forward, placement_r, position, ray, ray_hits, spawn_point, step_dt,
+    Brain, COOLDOWN, DAMAGE, Extra, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, Spawn,
+    TICK_HZ, Vec2, arena, arg, arg_or, flag, forward, is_npc, npc_id, placement_r, position, ray,
+    ray_hits, spawn_of, spawn_point, step_dt,
 };
 use arena_research::snapshot::{self, Ent, Event, Header, View};
 use pubsub_client::quinn;
@@ -48,10 +55,12 @@ fn life_topic(c: ClientId) -> TopicAlias {
     TopicAlias(c.0 * 2 + 1)
 }
 
+/// A client's connection and its reliable stream frames.
+type Link = (quinn::Connection, UnboundedSender<Vec<u8>>);
+
 struct Player {
-    conn: quinn::Connection,
-    /// Reliable stream frames.
-    events: UnboundedSender<Vec<u8>>,
+    /// None for NPCs.
+    link: Option<Link>,
     pos: Vec2,
     yaw: f32,
     inputs: VecDeque<Input>,
@@ -66,6 +75,9 @@ struct Player {
     sent: VecDeque<(u32, View)>,
     /// Relevancy topics this client is subscribed to.
     relevant: HashSet<TopicAlias>,
+    /// NPCs: the AI that makes their inputs.
+    brain: Option<Brain>,
+    extra: Extra,
 }
 
 /// Counters over the current report period.
@@ -93,6 +105,7 @@ struct Server {
     relevancy_every: u32,
     stamp: bool,
     delta: bool,
+    state_bytes: usize,
     period: Period,
 }
 
@@ -129,8 +142,12 @@ fn main() {
         relevancy_every: (tick_hz / RELEVANCY_HZ).round().max(1.0) as u32,
         stamp: flag("--stamp"),
         delta: !flag("--no-delta"),
+        state_bytes: arg_or("--state-bytes", 0),
         period: Period::default(),
     };
+    for i in 0..arg_or("--npcs", 0) {
+        s.join(npc_id(0, i), None);
+    }
     println!(
         "arena snapshot server on {listen}, cert {path}, view {view} m, {tick_hz} Hz, {}",
         if s.delta { "delta" } else { "full snapshots" }
@@ -138,6 +155,7 @@ fn main() {
     let period = Duration::from_secs_f64(1.0 / tick_hz);
     let mut deadline = Instant::now();
     let mut report = Instant::now();
+    let every = Duration::from_secs_f64(arg_or("--report-s", 10.0));
     loop {
         s.drain(&mut rx);
         let t0 = Instant::now();
@@ -147,7 +165,7 @@ fn main() {
         s.period.sim += t1 - t0;
         s.period.replication += t1.elapsed();
         s.period.ticks += 1;
-        if report.elapsed() >= Duration::from_secs(10) {
+        if report.elapsed() >= every {
             s.report(report.elapsed());
             report = Instant::now();
         }
@@ -197,7 +215,7 @@ impl Server {
     fn drain(&mut self, rx: &mut UnboundedReceiver<Net>) {
         while let Ok(n) = rx.try_recv() {
             match n {
-                Net::Join(id, conn, events) => self.join(id, conn, events),
+                Net::Join(id, conn, events) => self.join(id, Some((conn, events))),
                 Net::Input(id, i, ack) => {
                     if let Some(p) = self.players.get_mut(&id) {
                         p.acked = p.acked.max(ack);
@@ -214,21 +232,13 @@ impl Server {
         }
     }
 
-    fn join(&mut self, id: ClientId, conn: quinn::Connection, events: UnboundedSender<Vec<u8>>) {
+    fn join(&mut self, id: ClientId, link: Option<Link>) {
         let pos = spawn_point(&self.map, &mut self.rng);
-        self.spawns.insert(
-            id.0,
-            Spawn {
-                #[allow(clippy::cast_possible_truncation)]
-                hue: (id.0 * 67 % 360) as u16,
-                name: format!("P{}", id.0),
-            },
-        );
+        self.spawns.insert(id.0, spawn_of(id));
         self.players.insert(
             id,
             Player {
-                conn,
-                events,
+                link,
                 pos,
                 yaw: self.rng.range(0.0, std::f32::consts::TAU),
                 inputs: VecDeque::new(),
@@ -243,6 +253,8 @@ impl Server {
                 acked: 0,
                 sent: VecDeque::new(),
                 relevant: HashSet::new(),
+                brain: is_npc(id).then(|| Brain::new(id)),
+                extra: Extra::new(self.state_bytes, id),
             },
         );
         self.place(id, pos);
@@ -253,7 +265,9 @@ impl Server {
         let r = &mut self.relevancy;
         r.upsert_topic(root(id), placement_r(pos, self.view));
         r.upsert_topic(life_topic(id), placement_r(pos, self.life_radius));
-        r.set_position(id, position(pos));
+        if !is_npc(id) {
+            r.set_position(id, position(pos));
+        }
     }
 
     fn leave(&mut self, id: ClientId) {
@@ -276,8 +290,15 @@ impl Server {
         self.tick += 1;
         let dt = self.dt;
         let mut shots = Vec::new();
+        // What NPCs aim at: living players (not other NPCs).
+        let targets: Vec<Vec2> = (self.players.values())
+            .filter(|p| p.brain.is_none() && p.dead_for.is_none())
+            .map(|p| p.pos)
+            .collect();
         for (&id, p) in &mut self.players {
-            if let Some(i) = p.inputs.pop_front() {
+            if let Some(b) = &mut p.brain {
+                p.last = b.think(&self.map, p.pos, p.yaw, &targets);
+            } else if let Some(i) = p.inputs.pop_front() {
                 p.last = i;
             }
             p.cooldown = (p.cooldown - dt).max(0.0);
@@ -294,6 +315,9 @@ impl Server {
                 p.cooldown = COOLDOWN;
                 shots.push((id, p.pos, forward(p.yaw)));
             }
+        }
+        for (&id, p) in &mut self.players {
+            p.extra.step(id, self.tick, p.moving);
         }
         for (shooter, from, dir) in shots {
             self.shoot(shooter, from, dir);
@@ -327,8 +351,10 @@ impl Server {
         // Who the broker would deliver the shooter's Shot topic to: those it is relevant to.
         let frame = Event::Shot(shooter, shot).frame();
         for p in self.players.values() {
-            if p.relevant.contains(&root(shooter)) {
-                let _ = p.events.send(frame.clone());
+            if let Some((_, events)) = &p.link
+                && p.relevant.contains(&root(shooter))
+            {
+                let _ = events.send(frame.clone());
             }
         }
         let Some((vid, _)) = victim else { return };
@@ -347,8 +373,8 @@ impl Server {
                 victim: vid,
             })
             .frame();
-            for p in self.players.values() {
-                let _ = p.events.send(frame.clone());
+            for (_, events) in self.players.values().filter_map(|p| p.link.as_ref()) {
+                let _ = events.send(frame.clone());
             }
         }
     }
@@ -375,12 +401,13 @@ impl Server {
             .players
             .iter()
             .map(|(&id, p)| {
-                let e = Ent::new(p.pos, p.yaw, p.moving, p.dead_for.is_some(), Some(p.life));
+                let dead = p.dead_for.is_some();
+                let e = Ent::new(p.pos, p.yaw, p.moving, dead, Some(p.life), p.extra);
                 (id, e)
             })
             .collect();
         let stamp = if self.stamp { arena_3d::unix_us() } else { 0 };
-        for p in self.players.values_mut() {
+        for p in self.players.values_mut().filter(|p| p.link.is_some()) {
             let mut view: View = p
                 .relevant
                 .iter()
@@ -409,11 +436,12 @@ impl Server {
                 stamp,
                 ..Header::default()
             };
-            let max = p.conn.max_datagram_size().unwrap_or(1200);
+            let Some((conn, _)) = &p.link else { continue };
+            let max = conn.max_datagram_size().unwrap_or(1200);
             let parts = snapshot::encode(header, base.map(|b| &b.1), &view, &self.spawns, max);
             for d in parts {
                 self.period.bytes += d.len() as u64;
-                match p.conn.send_datagram(d.into()) {
+                match conn.send_datagram(d.into()) {
                     Ok(()) => self.period.datagrams += 1,
                     Err(_) => self.period.refused += 1,
                 }
@@ -434,7 +462,8 @@ impl Server {
         let line = serde_json::json!({
             "unix_ms": arena_3d::unix_us() / 1000,
             "tick": self.tick,
-            "players": self.players.len(),
+            "players": self.players.values().filter(|p| p.brain.is_none()).count(),
+            "npcs": self.players.values().filter(|p| p.brain.is_some()).count(),
             "delta": self.delta,
             "ticks": p.ticks,
             "sim_us_per_tick": per_tick(p.sim),

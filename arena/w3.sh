@@ -12,7 +12,9 @@
 # time, for staleness; bias bytes against P, see README), BIN (pubsub-server and arena-server,
 # default ../bin from build-lib.sh), ARENA_BIN (arena-bots and arena-snapshot-server, default
 # arena/target/release), BROKER_TOML (extra broker.toml lines, e.g. "worker_threads = 1"),
-# PIN_BROKER / PIN_SERVERS / PIN_BOTS (taskset CPU lists, Linux).
+# GAME_ARGS (to every game server and bot process, e.g. "--npcs 200 --state-bytes 64"),
+# SNAP_ARGS (to snapshot servers only, e.g. "--io-threads 1"), PIN_BROKER / PIN_SERVERS /
+# PIN_BOTS (taskset CPU lists, Linux).
 #
 # Writes bots-<s>.json per session, the processes' logs, and summary.json: CPU seconds of the
 # broker and of all game servers over the measured window, and per-bot means of the bots'
@@ -82,7 +84,8 @@ P | PD)
     wait_for cert.der
     for ((s = 0; s < k; s++)); do
         pin "${PIN_SERVERS:-}" "$bin/arena-server" --token t --cert cert.der \
-            --sessions "$k" --session "$s" ${stamp} ${xor} >"server-$s.log" 2>&1 &
+            --sessions "$k" --session "$s" --report-s 2 ${stamp} ${xor} ${GAME_ARGS:-} \
+            >"server-$s.log" 2>&1 &
         servers+=($!)
         pids+=($!)
     done
@@ -94,8 +97,8 @@ S | S0)
     [[ $cond == S0 ]] && nodelta=--no-delta
     for ((s = 0; s < k; s++)); do
         pin "${PIN_SERVERS:-}" "$arena_bin/arena-snapshot-server" \
-            --listen "127.0.0.1:$((4440 + s))" --cert-out "snap-$s.der" ${stamp} ${nodelta} \
-            >"server-$s.log" 2>&1 &
+            --listen "127.0.0.1:$((4440 + s))" --cert-out "snap-$s.der" --report-s 2 ${stamp} ${nodelta} \
+            ${GAME_ARGS:-} ${SNAP_ARGS:-} >"server-$s.log" 2>&1 &
         servers+=($!)
         pids+=($!)
         wait_for "snap-$s.der"
@@ -112,7 +115,7 @@ bots=()
 for ((s = 0; s < k; s++)); do
     pin "${PIN_BOTS:-}" "$arena_bin/arena-bots" ${bot_args[s]} --bots "$n" \
         --warmup "$warmup" --duration "$duration" --label "w3-$cond-k$k-s$s" \
-        --out "bots-$s.json" 2>"bots-$s.err" &
+        --out "bots-$s.json" ${GAME_ARGS:-} 2>"bots-$s.err" &
     bots+=($!)
 done
 
@@ -130,12 +133,16 @@ b1=0
 s1=0
 for p in "${servers[@]}"; do s1=$(calc "$s1 + $(cpu_s "$p")"); done
 
+# Servers' 10 s reports (JSON lines) that fall entirely in the bots' measured window.
+{ grep -h '^{' server-*.log || true; } | jq -s . >frames.json
 jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
-    --argjson window "$(calc "$t1 - $t0")" \
+    --argjson window "$(calc "$t1 - $t0")" --slurpfile frames frames.json \
+    --arg game "${GAME_ARGS:-}" \
     --argjson broker "$(calc "$b1 - $b0")" --argjson servers "$(calc "$s1 - $s0")" '
     def mean(f): (map(f) | add) / length;
     {
       condition: $cond, sessions: $k, players_per_session: $n, window_s: $window,
+      game_args: $game,
       cpu_s: { broker: $broker, servers: $servers, total: ($broker + $servers) },
       cores: (($broker + $servers) / $window),
       per_bot_per_s: {
@@ -145,6 +152,16 @@ jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
         feed: mean(.per_bot_per_s.feed)
       },
       mean_visible_players: mean(.mean_visible_players),
+      mean_visible_npcs: mean(.mean_visible_npcs // 0),
+      # Mean per-tick time over the servers'"'"' 2 s reports inside the window.
+      frame_us: (
+        (map(.window_unix_ms[0]) | max) as $from | (map(.window_unix_ms[1]) | min) as $to
+        | [$frames[0][] | select(.unix_ms - 2000 >= $from - 100 and .unix_ms <= $to + 100)]
+        | if length == 0 then null else {
+            reports: length,
+            sim: mean(.sim_us_per_tick), replication: mean(.replication_us_per_tick)
+          } end
+      ),
       disconnects: (map(.disconnects) | add)
     }' bots-*.json >summary.json
 cat summary.json
