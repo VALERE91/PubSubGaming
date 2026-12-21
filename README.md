@@ -1,7 +1,7 @@
 # PubSubGaming: research experiments
 
 Experiments, load generators and benchmarks for the PubSub broker for games. The broker,
-client library and example games live in their own repository, `pubsub-broker`; this one
+client library and example games live in their own repository, [YAPS](https://github.com/VALERE91/YAPS); this one
 depends on it at a pinned commit (`Cargo.toml`, `arena/Cargo.toml`), so each paper's numbers
 can be rebuilt from the code that produced them.
 

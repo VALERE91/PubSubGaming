@@ -1,6 +1,6 @@
 # Arena research
 
-Measurement code for the arena-3d game from the `pubsub-broker` library: the bots that
+Measurement code for the arena-3d game from the [YAPS](https://github.com/VALERE91/YAPS) library: the bots that
 measure it, and a snapshot-replication server that runs the same game without the broker,
 as the baseline. The game itself (`arena-server`, `arena-client`, the `arena_3d` crate) is
 in the library; `../build-lib.sh` builds `arena-server` and the broker at the pinned rev.
