@@ -133,16 +133,16 @@ b1=0
 s1=0
 for p in "${servers[@]}"; do s1=$(calc "$s1 + $(cpu_s "$p")"); done
 
-# Servers' 10 s reports (JSON lines) that fall entirely in the bots' measured window.
+# Servers' 2 s reports (JSON lines) that fall entirely in the bots' measured window.
 { grep -h '^{' server-*.log || true; } | jq -s . >frames.json
 jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
     --argjson window "$(calc "$t1 - $t0")" --slurpfile frames frames.json \
-    --arg game "${GAME_ARGS:-}" \
+    --arg game "${GAME_ARGS:-}" --arg snap "${SNAP_ARGS:-}" \
     --argjson broker "$(calc "$b1 - $b0")" --argjson servers "$(calc "$s1 - $s0")" '
     def mean(f): (map(f) | add) / length;
     {
       condition: $cond, sessions: $k, players_per_session: $n, window_s: $window,
-      game_args: $game,
+      game_args: $game, snap_args: $snap,
       cpu_s: { broker: $broker, servers: $servers, total: ($broker + $servers) },
       cores: (($broker + $servers) / $window),
       per_bot_per_s: {
@@ -159,7 +159,8 @@ jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
         | [$frames[0][] | select(.unix_ms - 2000 >= $from - 100 and .unix_ms <= $to + 100)]
         | if length == 0 then null else {
             reports: length,
-            sim: mean(.sim_us_per_tick), replication: mean(.replication_us_per_tick)
+            sim: mean(.sim_us_per_tick), replication: mean(.replication_us_per_tick),
+            compare: mean(.compare_us_per_tick), pairs: mean(.pairs_per_tick // 0)
           } end
       ),
       disconnects: (map(.disconnects) | add)

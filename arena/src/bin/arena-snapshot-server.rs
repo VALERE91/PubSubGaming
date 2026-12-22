@@ -9,13 +9,19 @@
 //! `arena-server` (same AI and changes, from `arena_3d`); NPCs are entities of the
 //! snapshots, the extra state a per-chunk delta field.
 //!
+//! `--props N` and `--sim-rays R` add an engine's costs, also as in `arena-server`: change
+//! detection over N properties, and simulation work. `--compare per-client` (default) keeps a
+//! shadow copy per client and visible entity and compares for each, as engines classically
+//! do; `--compare shared` compares once per entity, then each client reads its dirty mask.
+//!
 //! Every `--report-s` seconds (default 10) it prints one JSON line: players, NPCs, mean
 //! simulation and replication time per tick, snapshot bytes per second, datagrams sent and
 //! refused.
 //!
 //! Usage: `arena-snapshot-server [--listen 0.0.0.0:4440] [--cert-out cert.der]
 //! [--no-delta] [--stamp] [--view m] [--tick-hz hz] [--io-threads 2] [--npcs M]
-//! [--state-bytes B] [--report-s 10]`
+//! [--state-bytes B] [--props N] [--compare per-client|shared] [--sim-rays R]
+//! [--report-s 10]`
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -24,9 +30,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use arena_3d::{
-    Brain, COOLDOWN, DAMAGE, Extra, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, Spawn,
-    TICK_HZ, Vec2, arena, arg, arg_or, flag, forward, is_npc, npc_id, placement_r, position, ray,
-    ray_hits, spawn_of, spawn_point, step_dt,
+    Brain, COOLDOWN, DAMAGE, Extra, Input, Kill, Life, Obstacle, Props, RANGE, RESPAWN, Rng,
+    Shadow, Spawn, TICK_HZ, Vec2, arena, arg, arg_or, flag, forward, is_npc, look_around, npc_id,
+    placement_r, position, ray, ray_hits, spawn_of, spawn_point, step_dt,
 };
 use arena_research::snapshot::{self, Ent, Event, Header, View};
 use pubsub_client::quinn;
@@ -78,6 +84,8 @@ struct Player {
     /// NPCs: the AI that makes their inputs.
     brain: Option<Brain>,
     extra: Extra,
+    /// `--compare per-client`: the properties this client last saw, per visible entity.
+    shadows: HashMap<ClientId, Shadow>,
 }
 
 /// Counters over the current report period.
@@ -86,6 +94,11 @@ struct Period {
     ticks: u32,
     sim: Duration,
     replication: Duration,
+    /// Part of `replication`: change detection.
+    compare: Duration,
+    /// Client-entity pairs replicated.
+    pairs: u64,
+    dirty: u64,
     bytes: u64,
     datagrams: u64,
     refused: u64,
@@ -106,6 +119,12 @@ struct Server {
     stamp: bool,
     delta: bool,
     state_bytes: usize,
+    /// `--props` and `--sim-rays`.
+    props_n: usize,
+    sim_rays: u16,
+    props: HashMap<ClientId, Props>,
+    /// `--compare shared`: one shadow per entity.
+    shared: Option<HashMap<ClientId, Shadow>>,
     period: Period,
 }
 
@@ -143,6 +162,14 @@ fn main() {
         stamp: flag("--stamp"),
         delta: !flag("--no-delta"),
         state_bytes: arg_or("--state-bytes", 0),
+        props_n: arg_or("--props", 0),
+        sim_rays: arg_or("--sim-rays", 0),
+        props: HashMap::new(),
+        shared: match arg("--compare").as_deref() {
+            None | Some("per-client") => None,
+            Some("shared") => Some(HashMap::new()),
+            Some(c) => panic!("unknown --compare {c} (per-client or shared)"),
+        },
         period: Period::default(),
     };
     for i in 0..arg_or("--npcs", 0) {
@@ -235,6 +262,7 @@ impl Server {
     fn join(&mut self, id: ClientId, link: Option<Link>) {
         let pos = spawn_point(&self.map, &mut self.rng);
         self.spawns.insert(id.0, spawn_of(id));
+        self.props.insert(id, Props::new(self.props_n, id));
         self.players.insert(
             id,
             Player {
@@ -255,6 +283,7 @@ impl Server {
                 relevant: HashSet::new(),
                 brain: is_npc(id).then(|| Brain::new(id)),
                 extra: Extra::new(self.state_bytes, id),
+                shadows: HashMap::new(),
             },
         );
         self.place(id, pos);
@@ -275,6 +304,10 @@ impl Server {
             return;
         }
         self.spawns.remove(&id.0);
+        self.props.remove(&id);
+        if let Some(shared) = &mut self.shared {
+            shared.remove(&id);
+        }
         // Removing topics emits nothing: drop them from every subscriber here.
         for t in [root(id), life_topic(id)] {
             self.relevancy.remove_topic(t);
@@ -318,6 +351,10 @@ impl Server {
         }
         for (&id, p) in &mut self.players {
             p.extra.step(id, self.tick, p.moving);
+            std::hint::black_box(look_around(&self.map, p.pos, self.sim_rays));
+        }
+        for (&id, props) in &mut self.props {
+            props.step(id, self.tick);
         }
         for (shooter, from, dir) in shots {
             self.shoot(shooter, from, dir);
@@ -379,6 +416,37 @@ impl Server {
         }
     }
 
+    /// An engine's change detection over the properties of every relevant entity.
+    fn compare(&mut self) {
+        let t = Instant::now();
+        if let Some(shared) = &mut self.shared {
+            for (&id, props) in &self.props {
+                shared.entry(id).or_default().update(props);
+            }
+        }
+        let mut dirty = 0;
+        for p in self.players.values_mut().filter(|p| p.link.is_some()) {
+            let entities = (p.relevant.iter())
+                .filter(|t| t.0.is_multiple_of(2))
+                .map(|t| ClientId(t.0 / 2));
+            if let Some(shared) = &self.shared {
+                for id in entities {
+                    dirty += shared.get(&id).map_or(0, |s| u64::from(s.dirty()));
+                }
+            } else {
+                for id in entities {
+                    if let Some(props) = self.props.get(&id) {
+                        dirty += u64::from(p.shadows.entry(id).or_default().update(props));
+                    }
+                }
+                // An entity out of view loses its shadow, as an engine closes its channel.
+                p.shadows.retain(|&id, _| p.relevant.contains(&root(id)));
+            }
+        }
+        self.period.dirty += dirty;
+        self.period.compare += t.elapsed();
+    }
+
     /// Relevancy, then one snapshot per client.
     fn replicate(&mut self) {
         let positions: Vec<_> = self.players.iter().map(|(&id, p)| (id, p.pos)).collect();
@@ -396,6 +464,9 @@ impl Server {
                     };
                 }
             }
+        }
+        if self.props_n > 0 {
+            self.compare();
         }
         let ents: HashMap<ClientId, Ent> = self
             .players
@@ -424,6 +495,7 @@ impl Server {
                 })
                 .collect();
             view.sort_unstable_by_key(|e| e.0);
+            self.period.pairs += view.len() as u64;
             let base = if self.delta && p.acked != 0 {
                 p.sent.iter().find(|s| s.0 == p.acked)
             } else {
@@ -468,6 +540,9 @@ impl Server {
             "ticks": p.ticks,
             "sim_us_per_tick": per_tick(p.sim),
             "replication_us_per_tick": per_tick(p.replication),
+            "compare_us_per_tick": per_tick(p.compare),
+            "pairs_per_tick": p.pairs as f64 / f64::from(p.ticks.max(1)),
+            "dirty_per_tick": p.dirty as f64 / f64::from(p.ticks.max(1)),
             "snapshot_bytes_per_s": p.bytes as f64 / elapsed.as_secs_f64(),
             "datagrams": p.datagrams,
             "refused": p.refused,

@@ -81,6 +81,26 @@ BROKER_TOML="worker_threads = 1\nio_threads = 1" SNAP_ARGS="--io-threads 1" \
   GAME_ARGS="--npcs 200 --state-bytes 64" STAMP=1 ./w3.sh PD 4 50
 ```
 
+### Engine-like cost sweep
+
+Engines detect changes by comparing each entity's properties with what was last replicated.
+`sweep.sh` varies how many are compared (`--props N`) and prints total CPU per condition, to
+find the cost above which the broker wins:
+
+```sh
+SESSIONS="1 4" PROPS="0 16 64 256 1024" REPS=1 ./sweep.sh
+```
+
+| Label | Comparison |
+|---|---|
+| `S` | per client and visible entity (`--compare per-client`), as engines classically do |
+| `Sh` | once per entity, then each client reads the dirty mask (`--compare shared`), as Iris or push-model replication do |
+| `P`, `PD` | once per entity in `arena-server`, before publishing |
+
+The properties are compared but never sent, so bytes do not depend on N. `us_per_pair` is the
+cost c: comparison time per client-entity pair. `--sim-rays R` (through `GAME`) adds the same
+simulation work to every server.
+
 ### Broker XOR delta (PΔ)
 
 With `xor_delta_keyframe = K` in the broker's config, the broker delta-codes plain
