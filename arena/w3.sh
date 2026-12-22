@@ -21,6 +21,12 @@
 # ./arena-bots). Staleness then compares two clocks: synchronize them (PTP) and report the
 # error, or measure it on one machine.
 #
+# BROKER_VM: which system runs the broker (P, PD), always the same program and compiler, from
+# unikernel/ (see its README): "bare" on this host, "linux" in a trimmed Linux VM, "hermit" as a
+# unikernel. Empty (default): $BIN/pubsub-server on this host. VM_SMP: virtual cores (2, for one
+# worker and one I/O thread). VM_TAP, VM_ADDR, VM_GW: the VM's network, see unikernel/boot.sh;
+# without VM_TAP it goes through QEMU's user-mode network, for tests only.
+#
 # IDLE (s, 0): measure the idle host this long first, to subtract it from the energy.
 #
 # Writes bots-<s>.json per session, the processes' logs, and summary.json: CPU seconds of the
@@ -45,10 +51,12 @@ arena_bin=${ARENA_BIN:-$here/target/release}
 stamp=${STAMP:+--stamp}
 listen=${LISTEN:-127.0.0.1}
 idle=${IDLE:-0}
+vm=${BROKER_VM:-}
 # shellcheck source=arena/host.sh
 source "$here/host.sh"
 mkdir -p "$out"
 cd "$out"
+out=$PWD
 
 pids=()
 cleanup() { for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }
@@ -100,20 +108,48 @@ P | PD)
     } >broker.toml
     xor=""
     [[ $cond == PD ]] && xor=--xor-delta
-    pin "${PIN_BROKER:-}" "$bin/pubsub-server" --config broker.toml --dev --dev-cert-out cert.der \
-        >broker.log 2>&1 &
+    broker_addr=$listen:4433
+    uk=$here/../unikernel
+    case $vm in
+    "")
+        pin "${PIN_BROKER:-}" "$bin/pubsub-server" --config broker.toml --dev --dev-cert-out cert.der \
+            >broker.log 2>&1 &
+        ;;
+    bare)
+        pin "${PIN_BROKER:-}" "$uk/work/kernel/target/x86_64-unknown-linux-gnu/release/broker" \
+            "$(od -An -v -tx1 broker.toml | tr -d ' \n')" >broker.log 2>&1 &
+        ;;
+    linux | hermit)
+        # Inside the VM the broker takes every address it has.
+        sed -i.host 's/^listen.*/listen = "0.0.0.0:4433"/' broker.toml
+        [[ -n ${VM_TAP:-} ]] && { VM_ADDR=${VM_ADDR:-10.0.5.3/24}; export VM_ADDR; broker_addr=${VM_ADDR%/*}:4433; }
+        SMP=${VM_SMP:-2} FORWARD=$listen pin "${PIN_BROKER:-}" "$uk/boot.sh" broker "$vm" "$out/broker.toml" \
+            >broker.log 2>&1 &
+        ;;
+    *)
+        echo "unknown BROKER_VM $vm (bare, linux or hermit)" >&2
+        exit 2
+        ;;
+    esac
     broker=$!
     pids+=("$broker")
-    wait_for cert.der
+    if [[ -n $vm ]]; then
+        # The certificate is built into the program.
+        cp "${VM_CERT:-$uk/work/kernel/examples/broker/cert.der}" cert.der
+        for _ in $(seq 300); do grep -aq "broker up" broker.log && break; sleep 0.1; done
+        grep -aq "broker up" broker.log || { echo "the broker did not start:" >&2; tail -5 broker.log >&2; exit 1; }
+    else
+        wait_for cert.der
+    fi
     for ((s = 0; s < k; s++)); do
-        pin "${PIN_SERVERS:-}" "$bin/arena-server" --token t --broker "$listen:4433" --cert cert.der \
+        pin "${PIN_SERVERS:-}" "$bin/arena-server" --token t --broker "$broker_addr" --cert cert.der \
             --sessions "$k" --session "$s" --report-s 2 ${stamp} ${xor} ${GAME_ARGS:-} \
             >"server-$s.log" 2>&1 &
         servers+=($!)
         pids+=($!)
     done
     sleep 1
-    for ((s = 0; s < k; s++)); do bot_args[s]="--broker $listen:4433 --cert cert.der ${xor}"; done
+    for ((s = 0; s < k; s++)); do bot_args[s]="--broker $broker_addr --cert cert.der ${xor}"; done
     ;;
 S | S0)
     nodelta=""
@@ -177,7 +213,7 @@ for p in "${servers[@]}"; do s1=$(calc "$s1 + $(cpu_s "$p")"); done
 { grep -h '^{' server-*.log || true; } | jq -s . >frames.json
 jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
     --argjson window "$(calc "$t1 - $t0")" --slurpfile frames frames.json \
-    --arg game "${GAME_ARGS:-}" --arg snap "${SNAP_ARGS:-}" \
+    --arg game "${GAME_ARGS:-}" --arg snap "${SNAP_ARGS:-}" --arg vm "$vm" \
     --argjson host_busy "$(diff_or_null "$h0" "$h1")" --argjson host_j "$(energy_j "$e0" "$e1")" \
     --argjson idle_s "$idle" --argjson idle_j "$idle_j" --argjson idle_busy "$idle_busy" \
     --argjson bots_on_host "$([[ -n $remote ]] && echo false || echo true)" \
@@ -185,7 +221,7 @@ jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
     def mean(f): (map(f) | add) / length;
     {
       condition: $cond, sessions: $k, players_per_session: $n, window_s: $window,
-      game_args: $game, snap_args: $snap,
+      game_args: $game, snap_args: $snap, broker_vm: $vm,
       cpu_s: { broker: $broker, servers: $servers, total: ($broker + $servers) },
       cores: (($broker + $servers) / $window),
       host: {
@@ -212,6 +248,12 @@ jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
             compare: mean(.compare_us_per_tick), pairs: mean(.pairs_per_tick // 0)
           } end
       ),
+      # States received over those the visible entities (and the bot itself) should have sent.
+      delivered: mean(.per_bot_per_s.states /
+        ((.mean_visible_players + (.mean_visible_npcs // 0) + 1) * .scenario.tick_hz)),
+      # Worst session, ms; null unless STAMP=1.
+      staleness_ms: (map(.state_staleness_ms | values) | if length == 0 then null else {
+          p50: (map(.p50) | max), p99: (map(.p99) | max), max: (map(.max) | max) } end),
       disconnects: (map(.disconnects) | add)
     }' bots-*.json >summary.json
 cat summary.json

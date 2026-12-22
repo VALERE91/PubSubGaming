@@ -9,6 +9,7 @@ crates=(ring-0.17.14 quinn-udp-0.5.16 quinn-0.11.12 tokio-1.54.2 socket2-0.6.7)
 mkdir -p work/vendor
 git clone -q --filter=blob:none https://github.com/hermit-os/kernel.git work/kernel
 git -C work/kernel checkout -q "$rev"
+patch -sp1 -d work/kernel <patches/hermit-kernel.patch
 patches=""
 for c in "${crates[@]}"; do
     name=${c%-*}

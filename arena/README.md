@@ -98,6 +98,14 @@ Host figures include the bots unless `BOTS_SSH` runs them on another machine. St
 compares two clocks: synchronize them, or measure it on one machine. `host_test.sh` checks the
 counter arithmetic.
 
+### The broker in a VM or as a unikernel
+
+`BROKER_VM=bare|linux|hermit` runs the same broker program on this host, in a trimmed Linux VM,
+or on the Hermit unikernel; `gate.sh` checks an hour of the unikernel against bare metal. Build
+and network setup: [unikernel/README.md](../unikernel/README.md). `delivered` in `summary.json`
+is the share of the visible entities' states that arrived (just over 1 when none is lost, since
+the visible count is sampled).
+
 ### Engine-like cost sweep
 
 Engines detect changes by comparing each entity's properties with what was last replicated.
