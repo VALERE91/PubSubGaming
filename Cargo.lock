@@ -921,7 +921,7 @@ dependencies = [
 [[package]]
 name = "pubsub-client"
 version = "0.1.0"
-source = "git+https://github.com/VALERE91/YAPS.git?rev=5ea2d6fafdb7d13f7549a64122ba931a82ff94f2#5ea2d6fafdb7d13f7549a64122ba931a82ff94f2"
+source = "git+https://github.com/VALERE91/YAPS.git?rev=43e0c77a407423ef10ae24802f906e51ae275190#43e0c77a407423ef10ae24802f906e51ae275190"
 dependencies = [
  "bytes",
  "pubsub-net",
@@ -951,7 +951,7 @@ dependencies = [
 [[package]]
 name = "pubsub-net"
 version = "0.1.0"
-source = "git+https://github.com/VALERE91/YAPS.git?rev=5ea2d6fafdb7d13f7549a64122ba931a82ff94f2#5ea2d6fafdb7d13f7549a64122ba931a82ff94f2"
+source = "git+https://github.com/VALERE91/YAPS.git?rev=43e0c77a407423ef10ae24802f906e51ae275190#43e0c77a407423ef10ae24802f906e51ae275190"
 dependencies = [
  "bytes",
  "game-networking-sockets",
@@ -968,7 +968,7 @@ dependencies = [
 [[package]]
 name = "pubsub-proto"
 version = "0.1.0"
-source = "git+https://github.com/VALERE91/YAPS.git?rev=5ea2d6fafdb7d13f7549a64122ba931a82ff94f2#5ea2d6fafdb7d13f7549a64122ba931a82ff94f2"
+source = "git+https://github.com/VALERE91/YAPS.git?rev=43e0c77a407423ef10ae24802f906e51ae275190#43e0c77a407423ef10ae24802f906e51ae275190"
 dependencies = [
  "bytes",
  "thiserror",
@@ -977,7 +977,7 @@ dependencies = [
 [[package]]
 name = "pubsub-relevancy"
 version = "0.1.0"
-source = "git+https://github.com/VALERE91/YAPS.git?rev=5ea2d6fafdb7d13f7549a64122ba931a82ff94f2#5ea2d6fafdb7d13f7549a64122ba931a82ff94f2"
+source = "git+https://github.com/VALERE91/YAPS.git?rev=43e0c77a407423ef10ae24802f906e51ae275190#43e0c77a407423ef10ae24802f906e51ae275190"
 dependencies = [
  "pubsub-proto",
 ]
@@ -985,7 +985,7 @@ dependencies = [
 [[package]]
 name = "pubsub-resources"
 version = "0.1.0"
-source = "git+https://github.com/VALERE91/YAPS.git?rev=5ea2d6fafdb7d13f7549a64122ba931a82ff94f2#5ea2d6fafdb7d13f7549a64122ba931a82ff94f2"
+source = "git+https://github.com/VALERE91/YAPS.git?rev=43e0c77a407423ef10ae24802f906e51ae275190#43e0c77a407423ef10ae24802f906e51ae275190"
 dependencies = [
  "serde",
 ]
@@ -993,7 +993,7 @@ dependencies = [
 [[package]]
 name = "pubsub-server"
 version = "0.1.0"
-source = "git+https://github.com/VALERE91/YAPS.git?rev=5ea2d6fafdb7d13f7549a64122ba931a82ff94f2#5ea2d6fafdb7d13f7549a64122ba931a82ff94f2"
+source = "git+https://github.com/VALERE91/YAPS.git?rev=43e0c77a407423ef10ae24802f906e51ae275190#43e0c77a407423ef10ae24802f906e51ae275190"
 dependencies = [
  "bytes",
  "clap",

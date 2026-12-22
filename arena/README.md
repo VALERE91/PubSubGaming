@@ -68,7 +68,8 @@ reports inside the window). Pin processes on Linux with `PIN_BROKER`, `PIN_SERVE
 `PIN_BOTS` (taskset CPU lists).
 
 Fix the thread counts for comparable runs: the broker's with `BROKER_TOML` (extra
-`broker.toml` lines), the snapshot servers' with `SNAP_ARGS="--io-threads 1"`. The broker's
+`broker.toml` lines), the snapshot servers' with `SNAP_ARGS="--io-threads 1"`. On Linux, batch
+sends on both sides or neither: `batch_send = true` there, `--batch-send` here. The broker's
 default (4 workers + 2 I/O threads) cost 2.2x the CPU of 1 + 1 at 8 sessions on a laptop.
 
 The heavier, AA-like game: `GAME_ARGS="--npcs 200 --state-bytes 64"` goes to every game

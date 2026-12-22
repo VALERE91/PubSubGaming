@@ -14,12 +14,14 @@
 //! shadow copy per client and visible entity and compares for each, as engines classically
 //! do; `--compare shared` compares once per entity, then each client reads its dirty mask.
 //!
+//! `--batch-send`: the broker's `batch_send`, up to 64 packets per system call (Linux).
+//!
 //! Every `--report-s` seconds (default 10) it prints one JSON line: players, NPCs, mean
 //! simulation and replication time per tick, snapshot bytes per second, datagrams sent and
 //! refused.
 //!
 //! Usage: `arena-snapshot-server [--listen 0.0.0.0:4440] [--cert-out cert.der]
-//! [--no-delta] [--stamp] [--view m] [--tick-hz hz] [--io-threads 2] [--npcs M]
+//! [--no-delta] [--batch-send] [--stamp] [--view m] [--tick-hz hz] [--io-threads 2] [--npcs M]
 //! [--state-bytes B] [--props N] [--compare per-client|shared] [--sim-rays R]
 //! [--report-s 10]`
 
@@ -139,7 +141,8 @@ fn main() {
     let (config, cert) = snapshot::server_config();
     let path = arg("--cert-out").unwrap_or_else(|| "snapshot-cert.der".into());
     std::fs::write(&path, &cert).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let endpoint = pubsub_net::endpoint(listen, 8 << 20, Some(config)).expect("binding");
+    let endpoint =
+        pubsub_net::endpoint(listen, 8 << 20, Some(config), flag("--batch-send")).expect("binding");
     let (tx, mut rx) = unbounded_channel();
     rt.spawn(accept(endpoint, tx));
 
