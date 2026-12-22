@@ -16,11 +16,21 @@
 # SNAP_ARGS (to snapshot servers only, e.g. "--io-threads 1"), PIN_BROKER / PIN_SERVERS /
 # PIN_BOTS (taskset CPU lists, Linux).
 #
+# Clients on another machine: LISTEN (address the servers bind and clients dial, 127.0.0.1),
+# BOTS_SSH (ssh destination that runs the bots) and BOTS_BIN (arena-bots there, default
+# ./arena-bots). Staleness then compares two clocks: synchronize them (PTP) and report the
+# error, or measure it on one machine.
+#
+# IDLE (s, 0): measure the idle host this long first, to subtract it from the energy.
+#
 # Writes bots-<s>.json per session, the processes' logs, and summary.json: CPU seconds of the
 # broker and of all game servers over the measured window, and per-bot means of the bots'
-# reports. Bots' own CPU is not part of the condition's cost.
+# reports. Bots' own CPU is not part of the condition's cost. On Linux, `host` has the whole
+# host's busy CPU seconds and package joules (see host.sh); they include the bots unless
+# BOTS_SSH runs them elsewhere (`bots_on_host`).
 # Unquoted optional flags below vanish when empty instead of passing "".
-# shellcheck disable=SC2086
+# Remote commands are meant to expand here.
+# shellcheck disable=SC2086,SC2029
 set -euo pipefail
 
 cond=${1:?condition S, S0, P or PD}
@@ -33,6 +43,10 @@ duration=${DURATION:-20}
 bin=${BIN:-$here/../bin}
 arena_bin=${ARENA_BIN:-$here/target/release}
 stamp=${STAMP:+--stamp}
+listen=${LISTEN:-127.0.0.1}
+idle=${IDLE:-0}
+# shellcheck source=arena/host.sh
+source "$here/host.sh"
 mkdir -p "$out"
 cd "$out"
 
@@ -64,13 +78,22 @@ calc() { awk "BEGIN { print $1 }"; }
 
 wait_for() { for _ in $(seq 100); do [[ -s $1 ]] && return; sleep 0.1; done; echo "no $1" >&2; exit 1; }
 
+idle_energy="" idle_busy=null idle_j=null
+if [[ $idle != 0 ]]; then
+    idle_energy=$(energy_read)
+    idle_busy=$(host_busy_s)
+    sleep "$idle"
+    idle_j=$(energy_j "$idle_energy" "$(energy_read)")
+    idle_busy=$(diff_or_null "$idle_busy" "$(host_busy_s)")
+fi
+
 broker=""
 servers=()
 bot_args=()
 case $cond in
 P | PD)
     {
-        echo 'listen = "127.0.0.1:4433"'
+        echo "listen = \"$listen:4433\""
         echo 'server_tokens = ["t"]'
         [[ $cond == PD ]] && echo "xor_delta_keyframe = ${XOR_K:-30}"
         if [[ -n ${BROKER_TOML:-} ]]; then printf "%b\n" "$BROKER_TOML"; fi
@@ -83,26 +106,26 @@ P | PD)
     pids+=("$broker")
     wait_for cert.der
     for ((s = 0; s < k; s++)); do
-        pin "${PIN_SERVERS:-}" "$bin/arena-server" --token t --cert cert.der \
+        pin "${PIN_SERVERS:-}" "$bin/arena-server" --token t --broker "$listen:4433" --cert cert.der \
             --sessions "$k" --session "$s" --report-s 2 ${stamp} ${xor} ${GAME_ARGS:-} \
             >"server-$s.log" 2>&1 &
         servers+=($!)
         pids+=($!)
     done
     sleep 1
-    for ((s = 0; s < k; s++)); do bot_args[s]="--cert cert.der ${xor}"; done
+    for ((s = 0; s < k; s++)); do bot_args[s]="--broker $listen:4433 --cert cert.der ${xor}"; done
     ;;
 S | S0)
     nodelta=""
     [[ $cond == S0 ]] && nodelta=--no-delta
     for ((s = 0; s < k; s++)); do
         pin "${PIN_SERVERS:-}" "$arena_bin/arena-snapshot-server" \
-            --listen "127.0.0.1:$((4440 + s))" --cert-out "snap-$s.der" --report-s 2 ${stamp} ${nodelta} \
+            --listen "$listen:$((4440 + s))" --cert-out "snap-$s.der" --report-s 2 ${stamp} ${nodelta} \
             ${GAME_ARGS:-} ${SNAP_ARGS:-} >"server-$s.log" 2>&1 &
         servers+=($!)
         pids+=($!)
         wait_for "snap-$s.der"
-        bot_args[s]="--snapshot 127.0.0.1:$((4440 + s)) --cert snap-$s.der"
+        bot_args[s]="--snapshot $listen:$((4440 + s)) --cert snap-$s.der"
     done
     ;;
 *)
@@ -111,33 +134,53 @@ S | S0)
     ;;
 esac
 
+remote=${BOTS_SSH:-}
+if [[ -n $remote ]]; then
+    remote_dir=$(ssh "$remote" 'mktemp -d')
+    scp -q ./*.der "$remote:$remote_dir/"
+fi
 bots=()
 for ((s = 0; s < k; s++)); do
-    pin "${PIN_BOTS:-}" "$arena_bin/arena-bots" ${bot_args[s]} --bots "$n" \
-        --warmup "$warmup" --duration "$duration" --label "w3-$cond-k$k-s$s" \
-        --out "bots-$s.json" ${GAME_ARGS:-} 2>"bots-$s.err" &
+    args="${bot_args[s]} --bots $n --warmup $warmup --duration $duration"
+    args+=" --label w3-$cond-k$k-s$s ${GAME_ARGS:-}"
+    if [[ -n $remote ]]; then
+        # Resolve the binary before entering the run's directory. The report comes back on stdout.
+        ssh "$remote" "b=\$(realpath ${BOTS_BIN:-./arena-bots}) && cd $remote_dir && exec \$b $args" \
+            >"bots-$s.json" 2>"bots-$s.err" &
+    else
+        pin "${PIN_BOTS:-}" "$arena_bin/arena-bots" $args --out "bots-$s.json" 2>"bots-$s.err" &
+    fi
     bots+=($!)
 done
 
 # The bots measure from the end of their warmup; sample the servers' CPU at the same edges.
 sleep "$warmup"
 t0=$(now)
+e0=$(energy_read)
+h0=$(host_busy_s)
 b0=0
 [[ -n $broker ]] && b0=$(cpu_s "$broker")
 s0=0
 for p in "${servers[@]}"; do s0=$(calc "$s0 + $(cpu_s "$p")"); done
 for p in "${bots[@]}"; do wait "$p"; done
 t1=$(now)
+e1=$(energy_read)
+h1=$(host_busy_s)
 b1=0
 [[ -n $broker ]] && b1=$(cpu_s "$broker")
 s1=0
 for p in "${servers[@]}"; do s1=$(calc "$s1 + $(cpu_s "$p")"); done
+
+[[ -n $remote ]] && ssh "$remote" "rm -r $remote_dir"
 
 # Servers' 2 s reports (JSON lines) that fall entirely in the bots' measured window.
 { grep -h '^{' server-*.log || true; } | jq -s . >frames.json
 jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
     --argjson window "$(calc "$t1 - $t0")" --slurpfile frames frames.json \
     --arg game "${GAME_ARGS:-}" --arg snap "${SNAP_ARGS:-}" \
+    --argjson host_busy "$(diff_or_null "$h0" "$h1")" --argjson host_j "$(energy_j "$e0" "$e1")" \
+    --argjson idle_s "$idle" --argjson idle_j "$idle_j" --argjson idle_busy "$idle_busy" \
+    --argjson bots_on_host "$([[ -n $remote ]] && echo false || echo true)" \
     --argjson broker "$(calc "$b1 - $b0")" --argjson servers "$(calc "$s1 - $s0")" '
     def mean(f): (map(f) | add) / length;
     {
@@ -145,6 +188,12 @@ jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
       game_args: $game, snap_args: $snap,
       cpu_s: { broker: $broker, servers: $servers, total: ($broker + $servers) },
       cores: (($broker + $servers) / $window),
+      host: {
+        bots_on_host: $bots_on_host, busy_s: $host_busy, energy_j: $host_j,
+        idle: (if $idle_s > 0 then { s: $idle_s, busy_s: $idle_busy, energy_j: $idle_j } else null end),
+        net_w: (if $host_j != null and $idle_j != null
+                then $host_j / $window - $idle_j / $idle_s else null end)
+      },
       per_bot_per_s: {
         udp_rx_bytes: mean(.per_bot_per_s.udp_rx_bytes),
         udp_rx_packets: mean(.per_bot_per_s.udp_rx_packets),

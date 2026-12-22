@@ -81,6 +81,22 @@ BROKER_TOML="worker_threads = 1\nio_threads = 1" SNAP_ARGS="--io-threads 1" \
   GAME_ARGS="--npcs 200 --state-bytes 64" STAMP=1 ./w3.sh PD 4 50
 ```
 
+### Energy, host CPU and a separate client machine
+
+On Linux, `summary.json` also has `host`: the machine's busy CPU seconds and package joules
+over the window, which count kernel interrupt work and a VM's threads that per-process CPU
+misses. `IDLE=10` measures the idle host first and gives `net_w`, the power above idle. Only
+root can read the energy counters by default:
+
+```sh
+sudo chmod a+r /sys/class/powercap/intel-rapl:*/energy_uj   # also AMD; until reboot
+LISTEN=10.0.0.1 BOTS_SSH=clients BOTS_BIN=/opt/arena-bots IDLE=10 ./w3.sh PD 4 50
+```
+
+Host figures include the bots unless `BOTS_SSH` runs them on another machine. Staleness then
+compares two clocks: synchronize them, or measure it on one machine. `host_test.sh` checks the
+counter arithmetic.
+
 ### Engine-like cost sweep
 
 Engines detect changes by comparing each entity's properties with what was last replicated.
