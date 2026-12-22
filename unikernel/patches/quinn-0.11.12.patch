@@ -1,0 +1,10 @@
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -74,6 +74,7 @@
+     #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring")))] // `EndpointConfig::default()` is only available with these
+     pub fn client(addr: SocketAddr) -> io::Result<Self> {
+         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
++        #[cfg(not(target_os = "hermit"))]
+         if addr.is_ipv6() {
+             if let Err(e) = socket.set_only_v6(false) {
+                 tracing::debug!(%e, "unable to make socket dual-stack");
