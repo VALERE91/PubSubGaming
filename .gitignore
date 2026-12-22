@@ -29,3 +29,5 @@ Thumbs.db
 /bin/
 /.crates.toml
 /.crates2.json
+# Campaigns are gigabytes: archive them elsewhere.
+/results/

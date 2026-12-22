@@ -1,0 +1,12 @@
+[package]
+name = "timers"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1.19", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+hermit = { path = "../../crates/hermit", default-features = false }
+
+[features]
+default = ["hermit/acpi", "hermit/dhcpv4", "hermit/pci", "hermit/pci-ids", "hermit/udp"]

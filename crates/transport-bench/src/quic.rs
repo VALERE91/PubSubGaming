@@ -123,7 +123,7 @@ pub(crate) fn serve(
     server.transport_config(transport(best));
     // One socket per I/O thread with `best` (Linux sharding), one otherwise.
     let sockets = if best { threads.clamp(1, 8) } else { 1 };
-    let endpoints = pubsub_net::server_endpoints(listen, 8 << 20, server, sockets)?;
+    let endpoints = pubsub_net::server_endpoints(listen, 8 << 20, server, sockets, false)?;
     let addr = endpoints[0].local_addr()?;
     for endpoint in endpoints {
         let router = router.clone();
@@ -229,7 +229,7 @@ impl Connector {
         id: u32,
         rec: Arc<Recorder>,
     ) -> Result<Arc<dyn Outbound>, crate::Error> {
-        let endpoint = pubsub_net::endpoint(crate::any_addr(server), 1 << 20, None)?;
+        let endpoint = pubsub_net::endpoint(crate::any_addr(server), 1 << 20, None, false)?;
         let conn = endpoint
             .connect_with(self.config.clone(), server, "localhost")?
             .await?;

@@ -8,7 +8,9 @@
 //!
 //! Snapshot datagram: [`Header`] (22 bytes), then records. A record is the entity id (u32),
 //! a mask, and the fields the mask names, in bit order: position (2 × u16, [`arena_3d::put_pos`]), yaw (u16), flags
-//! (u8: moving, dead), health ([`Life`], 5 bytes), spawn (hue u16, name length u8, name).
+//! (u8: moving, dead), health ([`Life`], 5 bytes), spawn (hue u16, name length u8, name),
+//! extra state ([`Extra`]: a u16 mask of the chunks that changed, then those chunks, 8 bytes
+//! each; per-field delta, as Quake 3 and Unreal compare each property per client).
 //! `NO_LIFE` drops health (out of its level of detail), `GONE` drops the entity. A snapshot
 //! larger than a datagram is split into parts; each part holds whole records, and the client
 //! uses a snapshot only once every part arrived.
@@ -20,7 +22,7 @@ use pubsub_client::CertificateDer;
 use pubsub_client::quinn;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 
-use arena_3d::{Input, Kill, Life, Shot, Spawn, Vec2};
+use arena_3d::{EXTRA_CHUNKS, Extra, Input, Kill, Life, Shot, Spawn, Vec2};
 use pubsub_client::ClientId;
 
 fn rd<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
@@ -41,6 +43,7 @@ const LIFE: u8 = 8;
 const NO_LIFE: u8 = 16;
 const SPAWN: u8 = 32;
 const GONE: u8 = 64;
+const EXTRA: u8 = 128;
 
 /// What a client knows of one player.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -53,17 +56,27 @@ pub struct Ent {
     pub flags: u8,
     /// Health, within its level-of-detail radius only.
     pub life: Option<Life>,
+    /// Extra state (`--state-bytes`).
+    pub extra: Extra,
 }
 
 impl Ent {
     /// Entity of a player.
     #[must_use]
-    pub fn new(pos: Vec2, yaw: f32, moving: bool, dead: bool, life: Option<Life>) -> Self {
+    pub fn new(
+        pos: Vec2,
+        yaw: f32,
+        moving: bool,
+        dead: bool,
+        life: Option<Life>,
+        extra: Extra,
+    ) -> Self {
         Self {
             pos: arena_3d::quantize_pos(pos),
             yaw: arena_3d::yaw_u16(yaw),
             flags: u8::from(moving) | u8::from(dead) << 1,
             life,
+            extra,
         }
     }
 
@@ -145,6 +158,12 @@ fn record(out: &mut Vec<u8>, id: u32, old: Option<&Ent>, new: Option<&Ent>, spaw
         (Some(_), None) => mask |= NO_LIFE,
         _ => {}
     }
+    let chunks = (0..usize::from(n.extra.n))
+        .filter(|&c| old.is_none_or(|o| o.extra.chunks[c] != n.extra.chunks[c]))
+        .fold(0u16, |m, c| m | 1 << c);
+    if chunks != 0 {
+        mask |= EXTRA;
+    }
     if mask == 0 {
         return;
     }
@@ -169,6 +188,12 @@ fn record(out: &mut Vec<u8>, id: u32, old: Option<&Ent>, new: Option<&Ent>, spaw
         #[allow(clippy::cast_possible_truncation)] // at most 255
         out.push(name.len() as u8);
         out.extend_from_slice(name);
+    }
+    if mask & EXTRA != 0 {
+        out.extend_from_slice(&chunks.to_le_bytes());
+        for c in (0..EXTRA_CHUNKS).filter(|c| chunks & 1 << c != 0) {
+            out.extend_from_slice(&n.extra.chunks[c].to_le_bytes());
+        }
     }
 }
 
@@ -294,6 +319,15 @@ fn apply(view: &mut View, spawns: &mut HashMap<u32, Spawn>, body: &[u8]) -> Opti
             let len = usize::from(take(&mut at, 1)?[0]);
             let name = String::from_utf8_lossy(take(&mut at, len)?).into_owned();
             spawns.insert(id, Spawn { hue, name });
+        }
+        if mask & EXTRA != 0 {
+            let chunks = u16::from_le_bytes(take(&mut at, 2)?.try_into().ok()?);
+            for c in (0..EXTRA_CHUNKS).filter(|c| chunks & 1 << c != 0) {
+                e.extra.chunks[c] = u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?);
+                #[allow(clippy::cast_possible_truncation)] // below 16
+                let used = c as u8 + 1;
+                e.extra.n = e.extra.n.max(used);
+            }
         }
     }
     Some(())
@@ -484,6 +518,7 @@ mod tests {
                 hp,
                 ..Life::default()
             }),
+            Extra::default(),
         )
     }
 
@@ -549,6 +584,38 @@ mod tests {
         );
         assert_eq!(c.on_datagram(&parts[0]).map(|h| h.ack), Some(0));
         assert_eq!(c.view(), Some(&v2));
+    }
+
+    #[test]
+    fn extra_state_sends_only_changed_chunks() {
+        let id = ClientId(1);
+        let mut e = ent(1.0, None);
+        e.extra = Extra::new(64, id);
+        // The client starts from unused chunks at zero, as Ent::default has them.
+        let mut want = e;
+        want.extra.chunks[8..].fill(0);
+        let mut c = Assembler::default();
+        let v1: View = vec![(1, e)];
+        send(&mut c, &[], 1, &v1, 1200);
+        assert_eq!(c.view(), Some(&vec![(1, want)]));
+        // Moving changes the animation chunk only (tick 1 changes no other chunk here).
+        let mut e2 = e;
+        e2.extra.chunks[0] += 1;
+        let v2: View = vec![(1, e2)];
+        let h = Header {
+            tick: 2,
+            baseline: 1,
+            ..Header::default()
+        };
+        let parts = encode(h, Some(&v1), &v2, &HashMap::new(), 1200);
+        assert_eq!(
+            parts[0].len(),
+            HEADER + 4 + 1 + 2 + 8,
+            "id, mask, chunk mask, one chunk"
+        );
+        assert!(c.on_datagram(&parts[0]).is_some());
+        want.extra.chunks[0] += 1;
+        assert_eq!(c.view(), Some(&vec![(1, want)]));
     }
 
     #[test]

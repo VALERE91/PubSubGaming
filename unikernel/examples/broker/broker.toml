@@ -1,0 +1,5 @@
+listen = "0.0.0.0:9975"
+server_tokens = ["t"]
+worker_threads = 1
+io_threads = 1
+xor_delta_keyframe = 30

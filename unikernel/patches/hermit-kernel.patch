@@ -1,0 +1,20 @@
+diff --git a/src/executor/network.rs b/src/executor/network.rs
+index 46fdd958..51bedd4a 100644
+--- a/src/executor/network.rs
++++ b/src/executor/network.rs
+@@ -407,10 +407,13 @@ pub(crate) fn init() {
+ impl<'a> NetworkInterface<'a> {
+ 	#[cfg(feature = "udp")]
+ 	pub(crate) fn create_udp_handle(&mut self) -> Result<Handle, ()> {
++		// A broker's clients all share one socket, and game ticks arrive in bursts: with the
++		// former 64 and 4 slots, 6 % of the updates of 200 players were lost. The send buffer
++		// holds every slot at the Ethernet MTU, so slots run out first (see write_with_meta).
+ 		let udp_rx_buffer =
+-			udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 0x10000]);
++			udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4096], vec![0; 0x400000]);
+ 		let udp_tx_buffer =
+-			udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 0x10000]);
++			udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 256], vec![0; 0x80000]);
+ 		let udp_socket = udp::Socket::new(udp_rx_buffer, udp_tx_buffer);
+ 		let udp_handle = self.sockets.add(udp_socket);
+ 
