@@ -1,0 +1,14 @@
+[package]
+name = "broker"
+edition = "2024"
+
+[dependencies]
+pubsub-server = { git = "https://github.com/VALERE91/YAPS.git", rev = "43e0c77a407423ef10ae24802f906e51ae275190" }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+hermit = { path = "../../crates/hermit", default-features = false }
+
+[features]
+default = ["hermit/acpi", "hermit/dhcpv4", "hermit/pci", "hermit/pci-ids", "hermit/udp"]

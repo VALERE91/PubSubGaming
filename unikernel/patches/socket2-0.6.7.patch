@@ -1,0 +1,1286 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -90,7 +90,7 @@
+ name = "socket2"
+ path = "src/lib.rs"
+ 
+-[target.'cfg(any(unix, target_os = "wasi"))'.dependencies.libc]
++[target.'cfg(any(unix, any(target_os = "wasi", target_os = "hermit")))'.dependencies.libc]
+ version = "0.2.190"
+ 
+ [target."cfg(windows)".dependencies.windows-sys]
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -61,11 +61,11 @@
+ #![doc(test(attr(deny(warnings))))]
+ 
+ use std::fmt;
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ use std::io::IoSlice;
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ use std::marker::PhantomData;
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ use std::mem;
+ use std::mem::MaybeUninit;
+ use std::net::SocketAddr;
+@@ -109,7 +109,7 @@
+     ($from: ty, $for: ty) => {
+         impl From<$from> for $for {
+             fn from(socket: $from) -> $for {
+-                #[cfg(any(unix, all(target_os = "wasi", not(target_env = "p1"))))]
++                #[cfg(any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))))]
+                 unsafe {
+                     <$for>::from_raw_fd(socket.into_raw_fd())
+                 }
+@@ -177,13 +177,13 @@
+ mod sockref;
+ 
+ #[cfg_attr(
+-    any(unix, all(target_os = "wasi", not(target_env = "p1"))),
++    any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))),
+     path = "sys/unix.rs"
+ )]
+ #[cfg_attr(windows, path = "sys/windows.rs")]
+ mod sys;
+ 
+-#[cfg(not(any(windows, unix, all(target_os = "wasi", not(target_env = "p1")))))]
++#[cfg(not(any(windows, unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")))))]
+ compile_error!("Socket2 doesn't support the compile target");
+ 
+ use sys::c_int;
+@@ -195,7 +195,7 @@
+     target_os = "netbsd",
+     target_os = "redox",
+     target_os = "solaris",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+ )))]
+ pub use socket::InterfaceIndexOrAddress;
+ pub use socket::Socket;
+@@ -234,7 +234,7 @@
+     pub const IUCV: Domain = Domain(sys::AF_IUCV);
+ 
+     /// Domain for Unix socket communication, corresponding to `AF_UNIX`.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub const UNIX: Domain = Domain(sys::AF_UNIX);
+ 
+     /// Returns the correct domain for `address`.
+@@ -290,7 +290,7 @@
+     /// Type corresponding to `SOCK_SEQPACKET`.
+     #[cfg(all(
+         feature = "all",
+-        not(any(target_os = "espidf", target_os = "wasi", target_os = "horizon"))
++        not(any(target_os = "espidf", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon"))
+     ))]
+     pub const SEQPACKET: Type = Type(sys::SOCK_SEQPACKET);
+ 
+@@ -300,7 +300,7 @@
+         not(any(
+             target_os = "redox",
+             target_os = "espidf",
+-            target_os = "wasi",
++            any(target_os = "wasi", target_os = "hermit"),
+             target_os = "horizon"
+         ))
+     ))]
+@@ -331,11 +331,11 @@
+ 
+ impl Protocol {
+     /// Protocol corresponding to `ICMPv4`.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub const ICMPV4: Protocol = Protocol(sys::IPPROTO_ICMP);
+ 
+     /// Protocol corresponding to `ICMPv6`.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub const ICMPV6: Protocol = Protocol(sys::IPPROTO_ICMPV6);
+ 
+     /// Protocol corresponding to `TCP`.
+@@ -388,11 +388,11 @@
+ /// Flags for incoming messages.
+ ///
+ /// Flags provide additional information about incoming messages.
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ #[derive(Copy, Clone, Eq, PartialEq)]
+ pub struct RecvFlags(c_int);
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ impl RecvFlags {
+     /// Check if the message contains a truncated datagram.
+     ///
+@@ -551,7 +551,7 @@
+         target_os = "windows",
+         target_os = "cygwin",
+         target_os = "nuttx",
+-        all(target_os = "wasi", not(target_env = "p1")),
++        all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")),
+     ))]
+     pub const fn with_interval(self, interval: Duration) -> Self {
+         Self {
+@@ -583,7 +583,7 @@
+             target_os = "cygwin",
+             target_os = "windows",
+             target_os = "nuttx",
+-            all(target_os = "wasi", not(target_env = "p1")),
++            all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")),
+         )
+     ))]
+     pub const fn with_retries(self, retries: u32) -> Self {
+@@ -598,7 +598,7 @@
+ ///
+ /// This wraps `msghdr` on Unix and `WSAMSG` on Windows. Also see [`MsgHdrMut`]
+ /// for the variant used by `recvmsg(2)`.
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ #[repr(transparent)]
+ pub struct MsgHdr<'addr, 'bufs, 'control> {
+     inner: sys::msghdr,
+@@ -606,7 +606,7 @@
+     _lifetimes: PhantomData<(&'addr SockAddr, &'bufs IoSlice<'bufs>, &'control [u8])>,
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ impl<'addr, 'bufs, 'control> MsgHdr<'addr, 'bufs, 'control> {
+     /// Create a new `MsgHdr` with all empty/zero fields.
+     #[allow(clippy::new_without_default)]
+@@ -661,21 +661,21 @@
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ impl<'name, 'bufs, 'control> fmt::Debug for MsgHdr<'name, 'bufs, 'control> {
+     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+         "MsgHdr".fmt(fmt)
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ unsafe impl Send for MsgHdr<'_, '_, '_> {}
+ 
+ /// Configuration of a `recvmsg(2)` system call.
+ ///
+ /// This wraps `msghdr` on Unix and `WSAMSG` on Windows. Also see [`MsgHdr`] for
+ /// the variant used by `sendmsg(2)`.
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ #[repr(transparent)]
+ pub struct MsgHdrMut<'addr, 'bufs, 'control> {
+     inner: sys::msghdr,
+@@ -687,7 +687,7 @@
+     )>,
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ impl<'addr, 'bufs, 'control> MsgHdrMut<'addr, 'bufs, 'control> {
+     /// Create a new `MsgHdrMut` with all empty/zero fields.
+     #[allow(clippy::new_without_default)]
+@@ -744,18 +744,18 @@
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ impl<'name, 'bufs, 'control> fmt::Debug for MsgHdrMut<'name, 'bufs, 'control> {
+     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+         "MsgHdrMut".fmt(fmt)
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ unsafe impl Send for MsgHdrMut<'_, '_, '_> {}
+ 
+ #[test]
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ fn regression_673() {
+     // NOTE: ideally this would be moved into the tests directory, but at the
+     // time of writing Miri doesn't support recvmsg.
+--- a/src/sockaddr.rs
++++ b/src/sockaddr.rs
+@@ -1,14 +1,14 @@
+ use std::hash::Hash;
+ use std::mem::{self, size_of};
+ use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ use std::path::Path;
+ use std::{fmt, io, ptr};
+ 
+ #[cfg(windows)]
+ use windows_sys::Win32::Networking::WinSock::SOCKADDR_IN6_0;
+ 
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ use crate::sys::AF_UNIX;
+ use crate::sys::{c_int, sockaddr_in, sockaddr_in6, sockaddr_storage, AF_INET, AF_INET6};
+ use crate::Domain;
+@@ -215,7 +215,7 @@
+     /// Constructs a `SockAddr` with the family `AF_UNIX` and the provided path.
+     ///
+     /// Returns an error if the path is longer than `SUN_LEN`.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn unix<P>(path: P) -> io::Result<SockAddr>
+     where
+         P: AsRef<Path>,
+@@ -292,7 +292,7 @@
+ 
+     /// Returns true if this address is of a unix socket (for local interprocess communication),
+     /// i.e. it is from the `AF_UNIX` family, false otherwise.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn is_unix(&self) -> bool {
+         self.storage.ss_family == AF_UNIX as sa_family_t
+     }
+@@ -328,7 +328,7 @@
+                 ip,
+                 port,
+                 addr.sin6_flowinfo,
+-                #[cfg(any(unix, all(target_os = "wasi", not(target_env = "p1"))))]
++                #[cfg(any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))))]
+                 addr.sin6_scope_id,
+                 #[cfg(windows)]
+                 unsafe {
+@@ -385,7 +385,7 @@
+             storage.sin_family = AF_INET as sa_family_t;
+             storage.sin_port = addr.port().to_be();
+             storage.sin_addr = crate::sys::to_in_addr(addr.ip());
+-            #[cfg(not(target_os = "wasi"))]
++            #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+             {
+                 storage.sin_zero = Default::default();
+             }
+@@ -423,7 +423,7 @@
+             storage.sin6_port = addr.port().to_be();
+             storage.sin6_addr = crate::sys::to_in6_addr(addr.ip());
+             storage.sin6_flowinfo = addr.flowinfo();
+-            #[cfg(any(unix, all(target_os = "wasi", not(target_env = "p1"))))]
++            #[cfg(any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))))]
+             {
+                 storage.sin6_scope_id = addr.scope_id();
+             }
+@@ -507,7 +507,7 @@
+         let addr = SockAddr::from(std);
+         assert!(addr.is_ipv4());
+         assert!(!addr.is_ipv6());
+-        #[cfg(not(target_os = "wasi"))]
++        #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+         assert!(!addr.is_unix());
+         assert_eq!(addr.family(), AF_INET as sa_family_t);
+         assert_eq!(addr.domain(), Domain::IPV4);
+@@ -522,7 +522,7 @@
+         assert_eq!(addr.as_socket(), Some(SocketAddr::V4(std)));
+         assert_eq!(addr.as_socket_ipv4(), Some(std));
+         assert!(addr.as_socket_ipv6().is_none());
+-        #[cfg(all(unix, not(target_os = "wasi")))]
++        #[cfg(all(unix, not(any(target_os = "wasi", target_os = "hermit"))))]
+         {
+             assert!(addr.as_pathname().is_none());
+             assert!(addr.as_abstract_namespace().is_none());
+@@ -536,7 +536,7 @@
+         let addr = SockAddr::from(std);
+         assert!(addr.is_ipv6());
+         assert!(!addr.is_ipv4());
+-        #[cfg(not(target_os = "wasi"))]
++        #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+         assert!(!addr.is_unix());
+         assert_eq!(addr.family(), AF_INET6 as sa_family_t);
+         assert_eq!(addr.domain(), Domain::IPV6);
+@@ -551,7 +551,7 @@
+         assert_eq!(addr.as_socket(), Some(SocketAddr::V6(std)));
+         assert!(addr.as_socket_ipv4().is_none());
+         assert_eq!(addr.as_socket_ipv6(), Some(std));
+-        #[cfg(all(unix, not(target_os = "wasi")))]
++        #[cfg(all(unix, not(any(target_os = "wasi", target_os = "hermit"))))]
+         {
+             assert!(addr.as_pathname().is_none());
+             assert!(addr.as_abstract_namespace().is_none());
+--- a/src/socket.rs
++++ b/src/socket.rs
+@@ -8,13 +8,13 @@
+ 
+ use std::fmt;
+ use std::io::{self, Read, Write};
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ use std::io::{IoSlice, IoSliceMut};
+ use std::mem::MaybeUninit;
+ #[cfg(not(any(target_os = "nuttx")))]
+ use std::net::Ipv6Addr;
+ use std::net::{self, Ipv4Addr, Shutdown};
+-#[cfg(any(unix, all(target_os = "wasi", not(target_env = "p1"))))]
++#[cfg(any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))))]
+ use std::os::fd::{FromRawFd, IntoRawFd};
+ #[cfg(windows)]
+ use std::os::windows::io::{FromRawSocket, IntoRawSocket};
+@@ -24,7 +24,7 @@
+ #[cfg(all(unix, not(any(target_os = "redox", target_os = "horizon"))))]
+ use crate::MsgHdrMut;
+ use crate::{Domain, Protocol, SockAddr, TcpKeepalive, Type};
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ use crate::{MaybeUninitSlice, MsgHdr, RecvFlags};
+ 
+ /// Owned wrapper around a system socket.
+@@ -220,7 +220,7 @@
+         match res {
+             Ok(()) => return Ok(()),
+             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+-            #[cfg(any(unix, all(target_os = "wasi", not(target_env = "p1"))))]
++            #[cfg(any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))))]
+             Err(ref e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+             Err(e) => return Err(e),
+         }
+@@ -352,7 +352,7 @@
+     /// On Windows this can **not** be used function cannot be used on a
+     /// QOS-enabled socket, see
+     /// <https://docs.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaduplicatesocketw>.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn try_clone(&self) -> io::Result<Socket> {
+         sys::try_clone(self.as_raw()).map(Socket::from_raw)
+     }
+@@ -367,7 +367,7 @@
+     /// On Windows it is not possible retrieve the nonblocking mode status.
+     #[cfg(all(
+         feature = "all",
+-        any(unix, all(target_os = "wasi", not(target_env = "p1")))
++        any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")))
+     ))]
+     pub fn nonblocking(&self) -> io::Result<bool> {
+         sys::nonblocking(self.as_raw())
+@@ -427,7 +427,7 @@
+     /// [`recv`]: Socket::recv
+     /// [`out_of_band_inline`]: Socket::out_of_band_inline
+     #[cfg_attr(target_os = "redox", allow(rustdoc::broken_intra_doc_links))]
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn recv_out_of_band(&self, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
+         self.recv_with_flags(buf, sys::MSG_OOB)
+     }
+@@ -470,7 +470,7 @@
+     /// Note that the [`io::Read::read_vectored`] implementation calls this
+     /// function with `buf`s of type `&mut [IoSliceMut]`, allowing initialised
+     /// buffers to be used without using `unsafe`.
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn recv_vectored(
+         &self,
+         bufs: &mut [MaybeUninitSlice<'_>],
+@@ -489,7 +489,7 @@
+     /// as [`recv_vectored`].
+     ///
+     /// [`recv_vectored`]: Socket::recv_vectored
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn recv_vectored_with_flags(
+         &self,
+         bufs: &mut [MaybeUninitSlice<'_>],
+@@ -554,7 +554,7 @@
+     /// as [`recv_vectored`].
+     ///
+     /// [`recv_vectored`]: Socket::recv_vectored
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn recv_from_vectored(
+         &self,
+         bufs: &mut [MaybeUninitSlice<'_>],
+@@ -573,7 +573,7 @@
+     /// as [`recv_vectored`].
+     ///
+     /// [`recv_vectored`]: Socket::recv_vectored
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn recv_from_vectored_with_flags(
+         &self,
+         bufs: &mut [MaybeUninitSlice<'_>],
+@@ -657,7 +657,7 @@
+     }
+ 
+     /// Send data to the connected peer. Returns the amount of bytes written.
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn send_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+         self.send_vectored_with_flags(bufs, 0)
+     }
+@@ -667,7 +667,7 @@
+     #[doc = man_links!(sendmsg(2))]
+     ///
+     /// [`send_vectored`]: Socket::send_vectored
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn send_vectored_with_flags(
+         &self,
+         bufs: &[IoSlice<'_>],
+@@ -684,7 +684,7 @@
+     /// [`send`]: Socket::send
+     /// [`out_of_band_inline`]: Socket::out_of_band_inline
+     #[cfg_attr(target_os = "redox", allow(rustdoc::broken_intra_doc_links))]
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn send_out_of_band(&self, buf: &[u8]) -> io::Result<usize> {
+         self.send_with_flags(buf, sys::MSG_OOB)
+     }
+@@ -714,7 +714,7 @@
+     /// Send data to a peer listening on `addr`. Returns the amount of bytes
+     /// written.
+     #[doc = man_links!(sendmsg(2))]
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn send_to_vectored(&self, bufs: &[IoSlice<'_>], addr: &SockAddr) -> io::Result<usize> {
+         self.send_to_vectored_with_flags(bufs, addr, 0)
+     }
+@@ -723,7 +723,7 @@
+     /// arbitrary flags to the underlying `sendmsg`/`WSASendTo` call.
+     ///
+     /// [`send_to_vectored`]: Socket::send_to_vectored
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn send_to_vectored_with_flags(
+         &self,
+         bufs: &[IoSlice<'_>],
+@@ -735,7 +735,7 @@
+ 
+     /// Send a message on a socket using a message structure.
+     #[doc = man_links!(sendmsg(2))]
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     pub fn sendmsg(&self, msg: &MsgHdr<'_, '_, '_>, flags: sys::c_int) -> io::Result<usize> {
+         sys::sendmsg(self.as_raw(), msg, flags)
+     }
+@@ -854,7 +854,7 @@
+     target_os = "netbsd",
+     target_os = "redox",
+     target_os = "solaris",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+ )))]
+ #[derive(Debug, Copy, Clone)]
+ pub enum InterfaceIndexOrAddress {
+@@ -972,7 +972,7 @@
+     /// For more information about this option, see [`set_out_of_band_inline`].
+     ///
+     /// [`set_out_of_band_inline`]: Socket::set_out_of_band_inline
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"))))]
+     pub fn out_of_band_inline(&self) -> io::Result<bool> {
+         unsafe {
+             getsockopt::<c_int>(self.as_raw(), sys::SOL_SOCKET, sys::SO_OOBINLINE)
+@@ -986,7 +986,7 @@
+     /// receive data stream. Otherwise, out-of-band data is passed only when the
+     /// `MSG_OOB` flag is set during receiving. As per RFC6093, TCP sockets
+     /// using the Urgent mechanism are encouraged to set this flag.
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"))))]
+     pub fn set_out_of_band_inline(&self, oob_inline: bool) -> io::Result<()> {
+         unsafe {
+             setsockopt(
+@@ -1215,7 +1215,7 @@
+             target_os = "redox",
+             target_os = "espidf",
+             target_os = "nuttx",
+-            target_os = "wasi",
++            any(target_os = "wasi", target_os = "hermit"),
+             target_os = "horizon"
+         ))
+     ))]
+@@ -1247,7 +1247,7 @@
+             target_os = "redox",
+             target_os = "espidf",
+             target_os = "nuttx",
+-            target_os = "wasi",
++            any(target_os = "wasi", target_os = "hermit"),
+             target_os = "horizon"
+         ))
+     ))]
+@@ -1355,7 +1355,7 @@
+         target_os = "espidf",
+         target_os = "vita",
+         target_os = "cygwin",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     pub fn join_multicast_v4_n(
+@@ -1391,7 +1391,7 @@
+         target_os = "espidf",
+         target_os = "vita",
+         target_os = "cygwin",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     pub fn leave_multicast_v4_n(
+@@ -1428,7 +1428,7 @@
+         all(target_os = "nto", not(target_env = "nto71_iosock")),
+         target_os = "espidf",
+         target_os = "vita",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     pub fn join_ssm_v4(
+@@ -1468,7 +1468,7 @@
+         all(target_os = "nto", not(target_env = "nto71_iosock")),
+         target_os = "espidf",
+         target_os = "vita",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     pub fn leave_ssm_v4(
+@@ -1532,7 +1532,7 @@
+     /// For more information about this option, see [`set_multicast_if_v4`].
+     ///
+     /// [`set_multicast_if_v4`]: Socket::set_multicast_if_v4
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn multicast_if_v4(&self) -> io::Result<Ipv4Addr> {
+         unsafe {
+             getsockopt(self.as_raw(), sys::IPPROTO_IP, sys::IP_MULTICAST_IF).map(sys::from_in_addr)
+@@ -1542,7 +1542,7 @@
+     /// Set the value of the `IP_MULTICAST_IF` option for this socket.
+     ///
+     /// Specifies the interface to use for routing multicast packets.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn set_multicast_if_v4(&self, interface: &Ipv4Addr) -> io::Result<()> {
+         let interface = sys::to_in_addr(interface);
+         unsafe {
+@@ -1665,7 +1665,7 @@
+         target_os = "redox",
+         target_os = "solaris",
+         target_os = "haiku",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+     )))]
+     pub fn set_tos_v4(&self, tos: u32) -> io::Result<()> {
+         unsafe { setsockopt(self.as_raw(), sys::IPPROTO_IP, sys::IP_TOS, tos as c_int) }
+@@ -1684,7 +1684,7 @@
+         target_os = "redox",
+         target_os = "solaris",
+         target_os = "haiku",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+     )))]
+     pub fn tos_v4(&self) -> io::Result<u32> {
+         unsafe {
+@@ -1713,7 +1713,7 @@
+         target_os = "nuttx",
+         target_os = "vita",
+         target_os = "cygwin",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     pub fn set_recv_tos_v4(&self, recv_tos: bool) -> io::Result<()> {
+@@ -1748,7 +1748,7 @@
+         target_os = "nuttx",
+         target_os = "vita",
+         target_os = "cygwin",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     pub fn recv_tos_v4(&self) -> io::Result<bool> {
+@@ -1794,7 +1794,7 @@
+             target_os = "freebsd",
+             target_os = "dragonfly",
+             target_os = "netbsd",
+-            target_os = "wasi",
++            any(target_os = "wasi", target_os = "hermit"),
+             target_os = "horizon"
+         ))
+     ))]
+@@ -1827,7 +1827,7 @@
+             target_os = "freebsd",
+             target_os = "dragonfly",
+             target_os = "netbsd",
+-            target_os = "wasi",
++            any(target_os = "wasi", target_os = "hermit"),
+             target_os = "horizon"
+         ))
+     ))]
+@@ -1938,7 +1938,7 @@
+     /// For more information about this option, see [`set_multicast_hops_v6`].
+     ///
+     /// [`set_multicast_hops_v6`]: Socket::set_multicast_hops_v6
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn multicast_hops_v6(&self) -> io::Result<u32> {
+         unsafe {
+             getsockopt::<c_int>(self.as_raw(), sys::IPPROTO_IPV6, sys::IPV6_MULTICAST_HOPS)
+@@ -1951,7 +1951,7 @@
+     /// Indicates the number of "routers" multicast packets will transit for
+     /// this socket. The default value is 1 which means that multicast packets
+     /// don't leave the local network unless explicitly requested.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn set_multicast_hops_v6(&self, hops: u32) -> io::Result<()> {
+         unsafe {
+             setsockopt(
+@@ -2003,7 +2003,7 @@
+     /// For more information about this option, see [`set_multicast_if_v6`].
+     ///
+     /// [`set_multicast_if_v6`]: Socket::set_multicast_if_v6
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn multicast_if_v6(&self) -> io::Result<u32> {
+         unsafe {
+             getsockopt::<c_int>(self.as_raw(), sys::IPPROTO_IPV6, sys::IPV6_MULTICAST_IF)
+@@ -2016,7 +2016,7 @@
+     /// Specifies the interface to use for routing multicast packets. Unlike
+     /// ipv4, this is generally required in ipv6 contexts where network routing
+     /// prefixes may overlap.
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     pub fn set_multicast_if_v6(&self, interface: u32) -> io::Result<()> {
+         unsafe {
+             setsockopt(
+@@ -2157,7 +2157,7 @@
+         target_os = "espidf",
+         target_os = "nuttx",
+         target_os = "vita",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     pub fn recv_tclass_v6(&self) -> io::Result<bool> {
+@@ -2185,7 +2185,7 @@
+         target_os = "espidf",
+         target_os = "nuttx",
+         target_os = "vita",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     pub fn set_recv_tclass_v6(&self, recv_tclass: bool) -> io::Result<()> {
+@@ -2220,7 +2220,7 @@
+             target_os = "espidf",
+             target_os = "vita",
+             target_os = "cygwin",
+-            target_os = "wasi",
++            any(target_os = "wasi", target_os = "hermit"),
+             target_os = "horizon"
+         ))
+     ))]
+@@ -2251,7 +2251,7 @@
+             target_os = "espidf",
+             target_os = "vita",
+             target_os = "cygwin",
+-            target_os = "wasi",
++            any(target_os = "wasi", target_os = "hermit"),
+             target_os = "horizon"
+         ))
+     ))]
+@@ -2322,7 +2322,7 @@
+             target_os = "watchos",
+             target_os = "cygwin",
+             target_os = "nuttx",
+-            all(target_os = "wasi", not(target_env = "p1")),
++            all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")),
+         )
+     ))]
+     pub fn tcp_keepalive_interval(&self) -> io::Result<Duration> {
+@@ -2356,7 +2356,7 @@
+             target_os = "cygwin",
+             target_os = "windows",
+             target_os = "nuttx",
+-            all(target_os = "wasi", not(target_env = "p1")),
++            all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")),
+         )
+     ))]
+     pub fn tcp_keepalive_retries(&self) -> io::Result<u32> {
+@@ -2456,7 +2456,7 @@
+         self.recv(buf)
+     }
+ 
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+         // Safety: both `IoSliceMut` and `MaybeUninitSlice` promise to have the
+         // same layout, that of `iovec`/`WSABUF`. Furthermore, `recv_vectored`
+@@ -2474,7 +2474,7 @@
+         self.recv(buf)
+     }
+ 
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+         // Safety: see other `Read::read` impl.
+         let bufs = unsafe { &mut *(bufs as *mut [IoSliceMut<'_>] as *mut [MaybeUninitSlice<'_>]) };
+@@ -2487,7 +2487,7 @@
+         self.send(buf)
+     }
+ 
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+         self.send_vectored(bufs)
+     }
+@@ -2502,7 +2502,7 @@
+         self.send(buf)
+     }
+ 
+-    #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+         self.send_vectored(bufs)
+     }
+--- a/src/sockref.rs
++++ b/src/sockref.rs
+@@ -2,7 +2,7 @@
+ use std::marker::PhantomData;
+ use std::mem::ManuallyDrop;
+ use std::ops::Deref;
+-#[cfg(any(unix, all(target_os = "wasi", not(target_env = "p1"))))]
++#[cfg(any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))))]
+ use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+ #[cfg(windows)]
+ use std::os::windows::io::{AsRawSocket, AsSocket, FromRawSocket};
+@@ -77,7 +77,7 @@
+ }
+ 
+ /// On Windows, a corresponding `From<&impl AsSocket>` implementation exists.
+-#[cfg(any(unix, all(target_os = "wasi", not(target_env = "p1"))))]
++#[cfg(any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))))]
+ impl<'s, S> From<&'s S> for SockRef<'s>
+ where
+     S: AsFd,
+--- a/src/sys/hermit_libc.rs
++++ b/src/sys/hermit_libc.rs
+@@ -0,0 +1,39 @@
++//! `libc` for Hermit, plus names it lacks. Options with these numbers do not exist there:
++//! the kernel refuses them, so using one is an error at run time.
++#![allow(missing_docs, non_camel_case_types, dead_code, missing_debug_implementations)]
++pub use ::libc::*;
++
++const UNSUPPORTED: c_int = c_int::MAX;
++pub const IPV6_UNICAST_HOPS: c_int = UNSUPPORTED;
++pub const SO_TYPE: c_int = UNSUPPORTED;
++pub const IPV6_JOIN_GROUP: c_int = UNSUPPORTED;
++pub const IPV6_LEAVE_GROUP: c_int = UNSUPPORTED;
++pub const TCP_KEEPCNT: c_int = UNSUPPORTED;
++pub const TCP_KEEPINTVL: c_int = UNSUPPORTED;
++pub const TCP_KEEPIDLE: c_int = UNSUPPORTED;
++pub type suseconds_t = i64;
++
++#[derive(Clone, Copy)]
++#[repr(C)]
++pub struct timeval {
++    pub tv_sec: time_t,
++    pub tv_usec: suseconds_t,
++}
++#[derive(Clone, Copy)]
++#[repr(C)]
++pub struct linger {
++    pub l_onoff: c_int,
++    pub l_linger: c_int,
++}
++#[derive(Clone, Copy)]
++#[repr(C)]
++pub struct ip_mreq {
++    pub imr_multiaddr: in_addr,
++    pub imr_interface: in_addr,
++}
++#[derive(Clone, Copy)]
++#[repr(C)]
++pub struct ipv6_mreq {
++    pub ipv6mr_multiaddr: in6_addr,
++    pub ipv6mr_interface: c_uint,
++}
+--- a/src/sys/unix.rs
++++ b/src/sys/unix.rs
+@@ -6,10 +6,16 @@
+ // option. This file may not be copied, modified, or distributed
+ // except according to those terms.
+ 
++#[cfg(target_os = "hermit")]
++#[path = "hermit_libc.rs"]
++mod hermit_libc;
++#[cfg(target_os = "hermit")]
++use hermit_libc as libc;
++
+ use std::cmp::min;
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ use std::ffi::OsStr;
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ use std::io::IoSlice;
+ use std::marker::PhantomData;
+ use std::mem::{self, size_of, MaybeUninit};
+@@ -46,11 +52,11 @@
+ ))]
+ use std::num::NonZeroUsize;
+ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ use std::os::unix::ffi::OsStrExt;
+ #[cfg(all(feature = "all", unix))]
+ use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ use std::path::Path;
+ use std::ptr;
+ use std::time::{Duration, Instant};
+@@ -67,16 +73,16 @@
+ use libc::ssize_t;
+ use libc::{in6_addr, in_addr};
+ 
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ use crate::SockAddrStorage;
+ use crate::{Domain, Protocol, SockAddr, TcpKeepalive, Type};
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ use crate::{MsgHdr, MsgHdrMut, RecvFlags};
+ 
+ pub(crate) use std::ffi::c_int;
+ 
+ // Used in `Domain`.
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ pub(crate) use libc::AF_UNIX;
+ pub(crate) use libc::{AF_INET, AF_INET6};
+ 
+@@ -95,14 +101,14 @@
+     not(any(
+         target_os = "redox",
+         target_os = "espidf",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     ))
+ ))]
+ pub(crate) use libc::SOCK_RAW;
+ #[cfg(all(
+     feature = "all",
+-    not(any(target_os = "espidf", target_os = "wasi", target_os = "horizon"))
++    not(any(target_os = "espidf", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon"))
+ ))]
+ pub(crate) use libc::SOCK_SEQPACKET;
+ pub(crate) use libc::{SOCK_DGRAM, SOCK_STREAM};
+@@ -123,7 +129,7 @@
+     )
+ ))]
+ pub(crate) use libc::IPPROTO_UDPLITE;
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ pub(crate) use libc::{IPPROTO_ICMP, IPPROTO_ICMPV6};
+ pub(crate) use libc::{IPPROTO_TCP, IPPROTO_UDP};
+ // Used in `SockAddr`.
+@@ -136,11 +142,11 @@
+ #[cfg(not(any(
+     target_os = "redox",
+     target_os = "espidf",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+     target_os = "horizon"
+ )))]
+ pub(crate) use libc::MSG_TRUNC;
+-#[cfg(not(any(target_os = "redox", target_os = "wasi")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"))))]
+ pub(crate) use libc::SO_OOBINLINE;
+ // Used in `Socket`.
+ #[cfg(not(any(target_os = "nuttx")))]
+@@ -161,7 +167,7 @@
+         target_os = "haiku",
+         target_os = "espidf",
+         target_os = "vita",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "cygwin",
+         target_os = "horizon"
+     ))
+@@ -180,7 +186,7 @@
+     target_os = "espidf",
+     target_os = "nuttx",
+     target_os = "vita",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+     target_os = "horizon"
+ )))]
+ pub(crate) use libc::IPV6_RECVTCLASS;
+@@ -190,7 +196,7 @@
+         target_os = "redox",
+         target_os = "espidf",
+         target_os = "nuttx",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     ))
+ ))]
+@@ -210,7 +216,7 @@
+     target_os = "espidf",
+     target_os = "nuttx",
+     target_os = "vita",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+     target_os = "cygwin",
+     target_os = "horizon"
+ )))]
+@@ -220,7 +226,7 @@
+     target_os = "redox",
+     target_os = "solaris",
+     target_os = "haiku",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+ )))]
+ pub(crate) use libc::IP_TOS;
+ #[cfg(not(any(
+@@ -263,7 +269,7 @@
+     all(target_os = "nto", not(target_env = "nto71_iosock")),
+     target_os = "espidf",
+     target_os = "vita",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+     target_os = "horizon"
+ )))]
+ pub(crate) use libc::{
+@@ -285,7 +291,7 @@
+     target_os = "tvos",
+     target_os = "watchos",
+     target_os = "nuttx",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+ )))]
+ pub(crate) use libc::{IPV6_ADD_MEMBERSHIP, IPV6_DROP_MEMBERSHIP};
+ #[cfg(any(
+@@ -303,14 +309,14 @@
+     target_os = "solaris",
+     target_os = "tvos",
+     target_os = "watchos",
+-    all(target_os = "wasi", not(target_env = "p1")),
++    all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")),
+ ))]
+ pub(crate) use libc::{
+     IPV6_JOIN_GROUP as IPV6_ADD_MEMBERSHIP, IPV6_LEAVE_GROUP as IPV6_DROP_MEMBERSHIP,
+ };
+ #[cfg(all(feature = "all", any(target_os = "linux", target_os = "illumos")))]
+ pub(crate) use libc::{IPV6_MINHOPCOUNT, IP_MINTTL};
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ pub(crate) use libc::{IPV6_MULTICAST_HOPS, IPV6_MULTICAST_IF, IP_MULTICAST_IF, MSG_OOB};
+ #[cfg(all(
+     feature = "all",
+@@ -330,7 +336,7 @@
+         target_os = "watchos",
+         target_os = "cygwin",
+         target_os = "nuttx",
+-        all(target_os = "wasi", not(target_env = "p1")),
++        all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")),
+     )
+ ))]
+ pub(crate) use libc::{TCP_KEEPCNT, TCP_KEEPINTVL};
+@@ -365,6 +371,11 @@
+     ($fn: ident ( $($arg: expr),* $(,)* ) ) => {{
+         #[allow(unused_unsafe)]
+         let res = unsafe { libc::$fn($($arg, )*) };
++        // Hermit returns the negated error number instead of setting errno.
++        #[cfg(target_os = "hermit")]
++        if res < 0 {
++            return Err(std::io::Error::from_raw_os_error(-(res as i32)));
++        }
+         if res == -1 {
+             Err(std::io::Error::last_os_error())
+         } else {
+@@ -471,7 +482,7 @@
+     Domain,
+     libc::AF_INET,
+     libc::AF_INET6,
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     libc::AF_UNIX,
+     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+     libc::AF_PACKET,
+@@ -496,7 +507,7 @@
+             target_os = "netbsd",
+             target_os = "openbsd",
+             target_os = "cygwin",
+-            all(target_os = "wasi", not(target_env = "p1")),
++            all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")),
+         )
+     ))]
+     pub const fn nonblocking(self) -> Type {
+@@ -559,7 +570,7 @@
+     #[cfg(not(any(
+         target_os = "redox",
+         target_os = "espidf",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     libc::SOCK_RAW,
+@@ -567,11 +578,11 @@
+         target_os = "redox",
+         target_os = "haiku",
+         target_os = "espidf",
+-        target_os = "wasi",
++        any(target_os = "wasi", target_os = "hermit"),
+         target_os = "horizon"
+     )))]
+     libc::SOCK_RDM,
+-    #[cfg(not(any(target_os = "espidf", target_os = "wasi", target_os = "horizon")))]
++    #[cfg(not(any(target_os = "espidf", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+     libc::SOCK_SEQPACKET,
+     /* TODO: add these optional bit OR-ed flags:
+     #[cfg(any(
+@@ -599,9 +610,9 @@
+ 
+ impl_debug!(
+     Protocol,
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     libc::IPPROTO_ICMP,
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+     libc::IPPROTO_ICMPV6,
+     libc::IPPROTO_TCP,
+     libc::IPPROTO_UDP,
+@@ -626,7 +637,7 @@
+ );
+ 
+ /// Unix-only API.
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ impl RecvFlags {
+     /// Check if the message terminates a record.
+     ///
+@@ -679,7 +690,7 @@
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ impl std::fmt::Debug for RecvFlags {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         let mut s = f.debug_struct("RecvFlags");
+@@ -730,14 +741,14 @@
+ }
+ 
+ /// Returns the offset of the `sun_path` member of the passed unix socket address.
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ pub(crate) fn offset_of_path(storage: &libc::sockaddr_un) -> usize {
+     let base = storage as *const _ as usize;
+     let path = ptr::addr_of!(storage.sun_path) as usize;
+     path - base
+ }
+ 
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ #[allow(unsafe_op_in_unsafe_fn)]
+ pub(crate) fn unix_sockaddr(path: &Path) -> io::Result<SockAddr> {
+     let mut storage = SockAddrStorage::zeroed();
+@@ -829,39 +840,39 @@
+ }
+ 
+ // Used in `MsgHdr`.
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) use libc::msghdr;
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn set_msghdr_name(msg: &mut msghdr, name: *mut SockAddrStorage, name_len: socklen_t) {
+     msg.msg_name = name as *mut _;
+     msg.msg_namelen = name_len;
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ #[allow(clippy::unnecessary_cast)] // IovLen type can be `usize`.
+ pub(crate) fn set_msghdr_iov(msg: &mut msghdr, ptr: *mut libc::iovec, len: usize) {
+     msg.msg_iov = ptr;
+     msg.msg_iovlen = min(len, IovLen::MAX as usize) as IovLen;
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn set_msghdr_control(msg: &mut msghdr, ptr: *mut libc::c_void, len: usize) {
+     msg.msg_control = ptr;
+     msg.msg_controllen = len as _;
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn set_msghdr_flags(msg: &mut msghdr, flags: c_int) {
+     msg.msg_flags = flags;
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn msghdr_flags(msg: &msghdr) -> RecvFlags {
+     RecvFlags(msg.msg_flags)
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn msghdr_control_len(msg: &msghdr) -> usize {
+     msg.msg_controllen as _
+ }
+@@ -903,7 +914,7 @@
+ }
+ 
+ /// Unix only API (not available on WASI).
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ impl SockAddr {
+     /// Returns true if this address is an unnamed address from the `AF_UNIX` family (for local
+     /// interprocess communication), false otherwise.
+@@ -1108,14 +1119,14 @@
+         .map(|(_, addr)| addr)
+ }
+ 
+-#[cfg(not(target_os = "wasi"))]
++#[cfg(not(any(target_os = "wasi", target_os = "hermit")))]
+ pub(crate) fn try_clone(fd: RawSocket) -> io::Result<RawSocket> {
+     syscall!(fcntl(fd, libc::F_DUPFD_CLOEXEC, 0))
+ }
+ 
+ #[cfg(all(
+     feature = "all",
+-    any(unix, all(target_os = "wasi", not(target_env = "p1"))),
++    any(unix, all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1"))),
+     not(target_os = "vita")
+ ))]
+ pub(crate) fn nonblocking(fd: RawSocket) -> io::Result<bool> {
+@@ -1200,7 +1211,7 @@
+     Ok(sender)
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn recv_vectored(
+     fd: RawSocket,
+     bufs: &mut [crate::MaybeUninitSlice<'_>],
+@@ -1211,7 +1222,7 @@
+     Ok((n, msg.flags()))
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn recv_from_vectored(
+     fd: RawSocket,
+     bufs: &mut [crate::MaybeUninitSlice<'_>],
+@@ -1233,7 +1244,7 @@
+     Ok((n, msg.flags(), addr))
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn recvmsg(
+     fd: RawSocket,
+     msg: &mut MsgHdrMut<'_, '_, '_>,
+@@ -1252,7 +1263,7 @@
+     .map(|n| n as usize)
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn send_vectored(
+     fd: RawSocket,
+     bufs: &[IoSlice<'_>],
+@@ -1279,7 +1290,7 @@
+     .map(|n| n as usize)
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn send_to_vectored(
+     fd: RawSocket,
+     bufs: &[IoSlice<'_>],
+@@ -1290,7 +1301,7 @@
+     sendmsg(fd, &msg, flags)
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit"), target_os = "horizon")))]
+ pub(crate) fn sendmsg(fd: RawSocket, msg: &MsgHdr<'_, '_, '_>, flags: c_int) -> io::Result<usize> {
+     syscall!(sendmsg(fd, &msg.inner, flags)).map(|n| n as usize)
+ }
+@@ -1380,7 +1391,7 @@
+         target_os = "watchos",
+         target_os = "cygwin",
+         target_os = "nuttx",
+-        all(target_os = "wasi", not(target_env = "p1")),
++        all(any(target_os = "wasi", target_os = "hermit"), not(target_env = "p1")),
+     ))]
+     {
+         if let Some(interval) = keepalive.interval {
+@@ -1415,7 +1426,7 @@
+ /// Get the flags using `cmd`.
+ #[cfg(not(target_os = "vita"))]
+ fn fcntl_get(fd: RawSocket, cmd: c_int) -> io::Result<c_int> {
+-    syscall!(fcntl(fd, cmd))
++    syscall!(fcntl(fd, cmd, 0))
+ }
+ 
+ /// Add `flag` to the current set flags of `F_GETFD`.
+@@ -1515,7 +1526,7 @@
+     target_os = "espidf",
+     target_os = "vita",
+     target_os = "cygwin",
+-    target_os = "wasi",
++    any(target_os = "wasi", target_os = "hermit"),
+     target_os = "horizon"
+ )))]
+ pub(crate) const fn to_mreqn(
+@@ -1638,7 +1649,7 @@
+             target_os = "macos",
+             target_os = "tvos",
+             target_os = "watchos",
+-            target_os = "wasi",
++            any(target_os = "wasi", target_os = "hermit"),
+             target_os = "nuttx",
+             target_os = "horizon"
+         ),
+@@ -1731,7 +1742,7 @@
+     /// For more information about this option, see [`set_tcp_mss`].
+     ///
+     /// [`set_tcp_mss`]: crate::Socket::set_tcp_mss
+-    #[cfg(all(feature = "all", not(any(target_os = "redox", target_os = "wasi"))))]
++    #[cfg(all(feature = "all", not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit")))))]
+     pub fn tcp_mss(&self) -> io::Result<u32> {
+         unsafe {
+             getsockopt::<c_int>(self.as_raw(), libc::IPPROTO_TCP, libc::TCP_MAXSEG)
+@@ -1743,7 +1754,7 @@
+     ///
+     /// The `TCP_MAXSEG` option denotes the TCP Maximum Segment Size and is only
+     /// available on TCP sockets.
+-    #[cfg(all(feature = "all", not(any(target_os = "redox", target_os = "wasi"))))]
++    #[cfg(all(feature = "all", not(any(target_os = "redox", any(target_os = "wasi", target_os = "hermit")))))]
+     pub fn set_tcp_mss(&self, mss: u32) -> io::Result<()> {
+         unsafe {
+             setsockopt(
+@@ -2297,7 +2308,7 @@
+             target_os = "illumos",
+             target_os = "cygwin",
+             target_os = "nuttx",
+-            target_os = "wasi"
++            any(target_os = "wasi", target_os = "hermit")
+         ))
+     ))]
+     pub fn reuse_port(&self) -> io::Result<bool> {
+@@ -2319,7 +2330,7 @@
+             target_os = "illumos",
+             target_os = "cygwin",
+             target_os = "nuttx",
+-            target_os = "wasi"
++            any(target_os = "wasi", target_os = "hermit")
+         ))
+     ))]
+     pub fn set_reuse_port(&self, reuse: bool) -> io::Result<()> {
