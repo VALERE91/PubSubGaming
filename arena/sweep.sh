@@ -10,8 +10,10 @@
 # REPS (1), GAME ("--npcs 200 --state-bytes 64"), and w3.sh's. Every repetition runs all
 # configurations before the next one starts, so drift hits them alike.
 #
-# Appends one summary per run to <out dir>/sweep.jsonl and prints a table. compare_us_per_pair
-# is the cost c: change-detection time per client-entity pair.
+# Appends one summary per run to <out dir>/sweep.jsonl and prints a table (REPS=0 with an
+# existing out dir: only the table). The cost c per client-entity pair has two estimates:
+# wall_us/pair times the comparison itself, and overstates c when servers wait for a core;
+# cpu_us/pair is the CPU added since the same condition's props = 0 runs.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/../results/sweep/$(date +%Y%m%d-%H%M%S)}
@@ -37,8 +39,13 @@ for ((r = 1; r <= ${REPS:-1}; r++)); do
         done
     done
 done
+# shortcut: assumes 30 Hz; read the rate from GAME if a sweep ever changes --tick-hz.
 jq -rs '
-    ["cond", "K", "props", "cores", "broker", "servers", "repl_us", "compare_us", "us_per_pair",
+    (group_by([.label, .sessions]) | map({
+        key: "\(.[0].label) \(.[0].sessions)",
+        value: (map(select(.props == 0).cores) | if length > 0 then add / length else null end)
+    }) | from_entries) as $base
+    | ["cond", "K", "props", "cores", "broker", "servers", "repl_us", "compare_us", "wall_us/pair", "cpu_us/pair",
      "KB/bot/s", "disc"],
     (.[] | [.label, .sessions, .props,
         (.cores * 1000 | round / 1000),
@@ -47,5 +54,9 @@ jq -rs '
         (.frame_us.replication // 0 | round), (.frame_us.compare // 0 | round),
         (if (.frame_us.pairs // 0) > 0
          then .frame_us.compare / .frame_us.pairs * 1000 | round / 1000 else "-" end),
+        ($base["\(.label) \(.sessions)"] as $b
+         | if (.frame_us.pairs // 0) > 0 and $b != null
+           then (.cores - $b) * 1e6 / (.frame_us.pairs * 30 * .sessions) * 1000 | round / 1000
+           else "-" end),
         (.per_bot_per_s.udp_rx_bytes / 100 | round / 10), .disconnects])
     | @tsv' "$out/sweep.jsonl" | column -t

@@ -97,8 +97,10 @@ SESSIONS="1 4" PROPS="0 16 64 256 1024" REPS=1 ./sweep.sh
 | `Sh` | once per entity, then each client reads the dirty mask (`--compare shared`), as Iris or push-model replication do |
 | `P`, `PD` | once per entity in `arena-server`, before publishing |
 
-The properties are compared but never sent, so bytes do not depend on N. `us_per_pair` is the
-cost c: comparison time per client-entity pair. `--sim-rays R` (through `GAME`) adds the same
+The properties are compared but never sent, so bytes do not depend on N. The cost
+c per client-entity pair is printed twice: `wall_us/pair` times the comparison and includes
+waiting for a core; `cpu_us/pair` is the CPU added since N = 0. Use the second unless cores
+are pinned. `--sim-rays R` (through `GAME`) adds the same
 simulation work to every server.
 
 ### Broker XOR delta (PΔ)
