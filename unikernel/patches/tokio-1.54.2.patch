@@ -1,0 +1,253 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1002,7 +1002,7 @@
+ version = "2"
+ features = ["tokio"]
+ 
+-[target.'cfg(target_os = "wasi")'.dependencies.libc]
++[target.'cfg(any(target_os = "wasi", target_os = "hermit"))'.dependencies.libc]
+ version = "0.2.168"
+ optional = true
+ 
+--- a/src/macros/cfg.rs
++++ b/src/macros/cfg.rs
+@@ -59,12 +59,12 @@
+ }
+ 
+ /// Enables Unix-specific code, including WASI.
+-/// Use this macro instead of `cfg(any(unix, target_os = "wasi"))` to generate docs properly.
++/// Use this macro instead of `cfg(any(unix, target_os = "wasi", target_os = "hermit"))` to generate docs properly.
+ macro_rules! cfg_unix_or_wasi {
+     ($($item:item)*) => {
+         $(
+-            #[cfg(any(all(doc, docsrs), unix, target_os = "wasi"))]
+-            #[cfg_attr(docsrs, doc(cfg(any(unix, target_os = "wasi"))))]
++            #[cfg(any(all(doc, docsrs), unix, target_os = "wasi", target_os = "hermit"))]
++            #[cfg_attr(docsrs, doc(cfg(any(unix, target_os = "wasi", target_os = "hermit"))))]
+             $item
+         )*
+     }
+--- a/src/net/tcp/listener.rs
++++ b/src/net/tcp/listener.rs
+@@ -271,9 +271,9 @@
+     /// [`std::net::TcpListener`]: std::net::TcpListener
+     /// [`set_nonblocking`]: fn@std::net::TcpListener::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::TcpListener> {
+-        #[cfg(unix)]
++        #[cfg(any(unix, target_os = "hermit"))]
+         {
+-            use std::os::unix::io::{FromRawFd, IntoRawFd};
++            use std::os::fd::{FromRawFd, IntoRawFd};
+             self.io
+                 .into_inner()
+                 .map(IntoRawFd::into_raw_fd)
+@@ -404,10 +404,10 @@
+     }
+ }
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "hermit"))]
+ mod sys {
+     use super::TcpListener;
+-    use std::os::unix::prelude::*;
++    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+ 
+     impl AsRawFd for TcpListener {
+         fn as_raw_fd(&self) -> RawFd {
+--- a/src/net/tcp/socket.rs
++++ b/src/net/tcp/socket.rs
+@@ -172,6 +172,7 @@
+             target_os = "netbsd",
+             target_os = "openbsd",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))]
+         let ty = ty.nonblocking();
+         let inner = socket2::Socket::new(domain, ty, Some(socket2::Protocol::TCP))?;
+@@ -185,6 +186,7 @@
+             target_os = "netbsd",
+             target_os = "openbsd",
+             target_os = "wasi",
++            target_os = "hermit",
+         )))]
+         inner.set_nonblocking(true)?;
+         Ok(TcpSocket { inner })
+@@ -605,6 +607,7 @@
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "hermit",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -615,6 +618,7 @@
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))))
+     )]
+     pub fn tos_v4(&self) -> io::Result<u32> {
+@@ -635,6 +639,7 @@
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "hermit",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -645,6 +650,7 @@
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))))
+     )]
+     pub fn tos(&self) -> io::Result<u32> {
+@@ -669,6 +675,7 @@
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "hermit",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -679,6 +686,7 @@
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))))
+     )]
+     pub fn set_tos_v4(&self, tos: u32) -> io::Result<()> {
+@@ -699,6 +707,7 @@
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "hermit",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -709,6 +718,7 @@
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))))
+     )]
+     pub fn set_tos(&self, tos: u32) -> io::Result<()> {
+@@ -995,7 +1005,7 @@
+ 
+ // These trait implementations can't be build on Windows, so we completely
+ // ignore them, even when building documentation.
+-#[cfg(any(unix, target_os = "wasi"))]
++#[cfg(any(unix, target_os = "wasi", target_os = "hermit"))]
+ cfg_unix_or_wasi! {
+     impl AsRawFd for TcpSocket {
+         fn as_raw_fd(&self) -> RawFd {
+--- a/src/net/tcp/stream.rs
++++ b/src/net/tcp/stream.rs
+@@ -269,9 +269,9 @@
+     /// [`std::net::TcpStream`]: std::net::TcpStream
+     /// [`set_nonblocking`]: fn@std::net::TcpStream::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::TcpStream> {
+-        #[cfg(unix)]
++        #[cfg(any(unix, target_os = "hermit"))]
+         {
+-            use std::os::unix::io::{FromRawFd, IntoRawFd};
++            use std::os::fd::{FromRawFd, IntoRawFd};
+             self.io
+                 .into_inner()
+                 .map(IntoRawFd::into_raw_fd)
+@@ -1544,10 +1544,10 @@
+     }
+ }
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "hermit"))]
+ mod sys {
+     use super::TcpStream;
+-    use std::os::unix::prelude::*;
++    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+ 
+     impl AsRawFd for TcpStream {
+         fn as_raw_fd(&self) -> RawFd {
+--- a/src/net/udp.rs
++++ b/src/net/udp.rs
+@@ -2103,6 +2103,7 @@
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "hermit",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -2113,6 +2114,7 @@
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))))
+     )]
+     pub fn tos_v4(&self) -> io::Result<u32> {
+@@ -2133,6 +2135,7 @@
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "hermit",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -2143,6 +2146,7 @@
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))))
+     )]
+     pub fn tos(&self) -> io::Result<u32> {
+@@ -2167,6 +2171,7 @@
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "hermit",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -2177,6 +2182,7 @@
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))))
+     )]
+     pub fn set_tos_v4(&self, tos: u32) -> io::Result<()> {
+@@ -2197,6 +2203,7 @@
+         target_os = "illumos",
+         target_os = "haiku",
+         target_os = "wasi",
++        target_os = "hermit",
+     )))]
+     #[cfg_attr(
+         docsrs,
+@@ -2207,6 +2214,7 @@
+             target_os = "illumos",
+             target_os = "haiku",
+             target_os = "wasi",
++            target_os = "hermit",
+         ))))
+     )]
+     pub fn set_tos(&self, tos: u32) -> io::Result<()> {
+--- a/src/signal/ctrl_c.rs
++++ b/src/signal/ctrl_c.rs
+@@ -57,6 +57,10 @@
+ /// });
+ /// ```
+ pub async fn ctrl_c() -> io::Result<()> {
++    // Hermit has no signals: never completes.
++    #[cfg(target_os = "hermit")]
++    std::future::pending::<()>().await;
++    #[cfg(not(target_os = "hermit"))]
+     os_impl::ctrl_c()?.recv().await;
+     Ok(())
+ }
