@@ -65,11 +65,42 @@ struct Stats {
     visible_sum: u64,
     /// Same for NPCs.
     visible_npc_sum: u64,
+    /// Stamped states, and the sum of their ages.
+    stale_count: u64,
+    stale_sum_us: u64,
     ticks: u64,
     disconnected: bool,
 }
 
+/// Counters in [`Stats::counts`].
+const COUNTS: usize = 14;
+
 impl Stats {
+    /// Every counter with its name in the report.
+    fn counts(&self) -> [(&'static str, u64); COUNTS] {
+        [
+            ("states", self.states),
+            ("lives", self.lives),
+            ("shots", self.shots),
+            ("feed", self.feed),
+            ("spawns", self.spawns),
+            ("payload_bytes", self.bytes),
+            ("inputs_sent", self.inputs),
+            ("discovered", self.discovered),
+            ("lost", self.lost),
+            ("visible_players_sum", self.visible_sum),
+            ("visible_npcs_sum", self.visible_npc_sum),
+            ("ticks", self.ticks),
+            ("staleness_count", self.stale_count),
+            ("staleness_sum_us", self.stale_sum_us),
+        ]
+    }
+
+    fn stale(&mut self, age_us: u64, states: u64) {
+        self.stale_count += states;
+        self.stale_sum_us += age_us * states;
+    }
+
     fn add(&mut self, o: &Self) {
         self.states += o.states;
         self.lives += o.lives;
@@ -85,7 +116,44 @@ impl Stats {
         self.visible_sum += o.visible_sum;
         self.visible_npc_sum += o.visible_npc_sum;
         self.ticks += o.ticks;
+        self.stale_count += o.stale_count;
+        self.stale_sum_us += o.stale_sum_us;
         self.disconnected |= o.disconnected;
+    }
+}
+
+/// What a bot hands back at the end.
+struct Outcome {
+    id: u32,
+    stats: Stats,
+    stale: Histogram<u64>,
+    seconds: Seconds,
+}
+
+/// Counter increments in each second of the measured window.
+struct Seconds {
+    from: Instant,
+    last: Stats,
+    deltas: Vec<[u64; COUNTS]>,
+}
+
+impl Seconds {
+    fn new(from: Instant) -> Self {
+        Self {
+            from,
+            last: Stats::default(),
+            deltas: Vec::new(),
+        }
+    }
+
+    /// Closes every second that has ended; call it at least once per second.
+    fn update(&mut self, now: Instant, s: &Stats) {
+        while now.saturating_duration_since(self.from).as_secs() > self.deltas.len() as u64 {
+            let (new, old) = (s.counts(), self.last.counts());
+            self.deltas
+                .push(std::array::from_fn(|i| new[i].1 - old[i].1));
+            self.last = *s;
+        }
     }
 }
 
@@ -166,12 +234,15 @@ async fn main() {
     let mut total = Stats::default();
     let mut stale = staleness_histogram();
     let mut disconnects = 0;
+    let mut outcomes = Vec::new();
     while let Some(r) = running.join_next().await {
-        let (s, h) = r.expect("bot task");
-        disconnects += u64::from(s.disconnected);
-        total.add(&s);
-        stale.add(&h).expect("same bounds");
+        let o = r.expect("bot task");
+        disconnects += u64::from(o.stats.disconnected);
+        total.add(&o.stats);
+        stale.add(&o.stale).expect("same bounds");
+        outcomes.push(o);
     }
+    outcomes.sort_unstable_by_key(|o| o.id);
     report(
         bots,
         duration,
@@ -180,10 +251,54 @@ async fn main() {
         disconnects,
         &resources,
         &stale,
+        &outcomes,
     );
 }
 
+/// Every counter of every bot, with the quantiles of its own states' ages.
+#[allow(clippy::cast_precision_loss)]
+fn per_bot(outcomes: &[Outcome]) -> Vec<serde_json::Value> {
+    outcomes
+        .iter()
+        .map(|o| {
+            let mut v = serde_json::json!({
+                "id": o.id, "disconnected": o.stats.disconnected,
+                "udp_rx_bytes": o.stats.udp_rx, "udp_rx_packets": o.stats.udp_rx_packets,
+            });
+            for (name, n) in o.stats.counts() {
+                v[name] = n.into();
+            }
+            if !o.stale.is_empty() {
+                let q = |x: f64| o.stale.value_at_quantile(x) as f64 / 1000.0;
+                v["staleness_ms"] = serde_json::json!({
+                    "p50": q(0.5), "p99": q(0.99), "max": o.stale.max() as f64 / 1000.0,
+                });
+            }
+            v
+        })
+        .collect()
+}
+
+/// Sums over the bots for each second of the window: one array per counter.
+fn per_second(outcomes: &[Outcome]) -> serde_json::Value {
+    let seconds = outcomes.iter().map(|o| o.seconds.deltas.len()).max();
+    let mut sums = vec![[0u64; COUNTS]; seconds.unwrap_or(0)];
+    for o in outcomes {
+        for (sum, d) in sums.iter_mut().zip(&o.seconds.deltas) {
+            for (a, b) in sum.iter_mut().zip(d) {
+                *a += b;
+            }
+        }
+    }
+    let mut v = serde_json::json!({});
+    for (i, (name, _)) in Stats::default().counts().iter().enumerate() {
+        v[*name] = sums.iter().map(|s| s[i]).collect::<Vec<_>>().into();
+    }
+    v
+}
+
 #[allow(clippy::cast_precision_loss)] // counts and microseconds stay far below 2^52
+#[allow(clippy::too_many_arguments)] // called once
 fn report(
     bots: usize,
     duration: Duration,
@@ -192,6 +307,7 @@ fn report(
     disconnects: u64,
     resources: &Resources,
     stale: &Histogram<u64>,
+    outcomes: &[Outcome],
 ) {
     let per_bot_s = |v: u64| v as f64 / bots.max(1) as f64 / duration.as_secs_f64().max(1e-9);
     let visible = t.visible_sum as f64 / t.ticks.max(1) as f64;
@@ -226,8 +342,15 @@ fn report(
                 "max": stale.max() as f64 / 1000.0,
             })
         }),
+        // [age µs, states] pairs, 3 significant digits: merge and take any quantile.
+        "state_staleness_hist_us": stale
+            .iter_recorded()
+            .map(|v| [v.value_iterated_to(), v.count_at_value()])
+            .collect::<Vec<_>>(),
         "disconnects": disconnects,
         "bots_resources": resources,
+        "per_bot": per_bot(outcomes),
+        "per_second": per_second(outcomes),
     });
     let json = serde_json::to_string_pretty(&v).unwrap_or_default();
     match arg("--out") {
@@ -309,16 +432,12 @@ impl Bot {
     }
 }
 
-async fn play(
-    mut c: Client,
-    map: Arc<[Obstacle]>,
-    measure_from: Instant,
-    end: Instant,
-) -> (Stats, Histogram<u64>) {
+async fn play(mut c: Client, map: Arc<[Obstacle]>, measure_from: Instant, end: Instant) -> Outcome {
     let me = c.id();
     let mut bot = new_bot(me);
     let mut stats = Stats::default();
     let mut stale = staleness_histogram();
+    let mut seconds = Seconds::new(measure_from);
     let mut tick =
         tokio::time::interval(Duration::from_secs_f64(1.0 / arg_or("--tick-hz", TICK_HZ)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -337,6 +456,7 @@ async fn play(
         tokio::select! {
             () = &mut deadline => break,
             _ = tick.tick() => {
+                seconds.update(Instant::now(), &stats);
                 let input = bot.decide(&map, Instant::now());
                 if let Some(t) = bot.input
                     && c.publish(t, input.encode()).is_ok()
@@ -366,7 +486,13 @@ async fn play(
         (stats.udp_rx, stats.udp_rx_packets) = (b1 - b, d1 - d);
     }
     c.close();
-    (stats, stale)
+    seconds.update(end, &stats);
+    Outcome {
+        id: me.0,
+        stats,
+        stale,
+        seconds,
+    }
 }
 
 /// Updates the bot's view, and while measuring its stats and the staleness of stamped
@@ -405,7 +531,9 @@ fn on_event(
                     if let (Some(h), Some(sent)) =
                         (stale, arena_3d::stamp_of(&m.payload, bot.extra))
                     {
-                        let _ = h.record(arena_3d::unix_us().saturating_sub(sent).max(1));
+                        let age = arena_3d::unix_us().saturating_sub(sent).max(1);
+                        let _ = h.record(age);
+                        s.stale(age, 1);
                     }
                     if let Some(st) = State::decode(&m.payload) {
                         bot.states.insert(*id, st);
@@ -461,21 +589,28 @@ async fn read_events(mut recv: quinn::RecvStream, tx: UnboundedSender<(Event, u6
 
 /// [`play`] against `arena-snapshot-server`: inputs carry the snapshot ack, states come from
 /// complete snapshots, shots and kills from the reliable stream.
+#[allow(clippy::too_many_lines)] // one event loop
 async fn play_snapshot(
     conn: quinn::Connection,
     map: Arc<[Obstacle]>,
     measure_from: Instant,
     end: Instant,
-) -> (Stats, Histogram<u64>) {
+) -> Outcome {
     let mut stats = Stats::default();
     let mut stale = staleness_histogram();
+    let mut seconds = Seconds::new(measure_from);
     let welcome = match conn.accept_uni().await {
         Ok(mut recv) => read_frame(&mut recv).await.map(|w| (w, recv)),
         Err(_) => None,
     };
     let Some(((Event::Welcome(me), _), recv)) = welcome else {
         stats.disconnected = true;
-        return (stats, stale);
+        return Outcome {
+            id: 0,
+            stats,
+            stale,
+            seconds,
+        };
     };
     let (tx, mut events) = unbounded_channel();
     tokio::spawn(read_events(recv, tx));
@@ -494,6 +629,7 @@ async fn play_snapshot(
         if measuring && rx0.is_none() {
             rx0 = Some(conn.stats().udp_rx);
         }
+        seconds.update(Instant::now(), &stats);
         let mut scratch = Stats::default();
         let s = if measuring { &mut stats } else { &mut scratch };
         tokio::select! {
@@ -536,6 +672,7 @@ async fn play_snapshot(
                 if measuring && h.stamp != 0 {
                     let age = arena_3d::unix_us().saturating_sub(h.stamp).max(1);
                     let _ = stale.record_n(age, view.len() as u64);
+                    s.stale(age, view.len() as u64);
                 }
             }
             e = events.recv() => {
@@ -557,5 +694,11 @@ async fn play_snapshot(
         (stats.udp_rx, stats.udp_rx_packets) = (now.bytes - r.bytes, now.datagrams - r.datagrams);
     }
     conn.close(0u8.into(), b"done");
-    (stats, stale)
+    seconds.update(end, &stats);
+    Outcome {
+        id: me.0,
+        stats,
+        stale,
+        seconds,
+    }
 }

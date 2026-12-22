@@ -57,6 +57,9 @@ source "$here/host.sh"
 mkdir -p "$out"
 cd "$out"
 out=$PWD
+# For campaign.py: what the run is doing, and its processes.
+phase() { echo "$1" >phase.tmp && mv phase.tmp phase; }
+phase idle
 
 pids=()
 cleanup() { for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }
@@ -84,7 +87,12 @@ cpu_s() {
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
 calc() { awk "BEGIN { print $1 }"; }
 
-wait_for() { for _ in $(seq 100); do [[ -s $1 ]] && return; sleep 0.1; done; echo "no $1" >&2; exit 1; }
+# Waits for a file the program logging to $2 writes when it is up.
+wait_for() {
+    for _ in $(seq 100); do [[ -s $1 ]] && return; sleep 0.1; done
+    echo "no $1 after 10 s: $(grep -av '^ *|* *^*$' "$2" | tail -3 | tr '\n' ' ')" >&2
+    exit 1
+}
 
 idle_energy="" idle_busy=null idle_j=null
 if [[ $idle != 0 ]]; then
@@ -94,6 +102,10 @@ if [[ $idle != 0 ]]; then
     idle_j=$(energy_j "$idle_energy" "$(energy_read)")
     idle_busy=$(diff_or_null "$idle_busy" "$(host_busy_s)")
 fi
+
+phase start
+# Fails the run when a program that should be running is gone.
+still_up() { kill -0 "$1" 2>/dev/null && return; echo "a program died: $2: $(tail -2 "$2" | tr '\n' ' ')" >&2; exit 1; }
 
 broker=""
 servers=()
@@ -139,7 +151,7 @@ P | PD)
         for _ in $(seq 300); do grep -aq "broker up" broker.log && break; sleep 0.1; done
         grep -aq "broker up" broker.log || { echo "the broker did not start:" >&2; tail -5 broker.log >&2; exit 1; }
     else
-        wait_for cert.der
+        wait_for cert.der broker.log
     fi
     for ((s = 0; s < k; s++)); do
         pin "${PIN_SERVERS:-}" "$bin/arena-server" --token t --broker "$broker_addr" --cert cert.der \
@@ -160,7 +172,7 @@ S | S0)
             ${GAME_ARGS:-} ${SNAP_ARGS:-} >"server-$s.log" 2>&1 &
         servers+=($!)
         pids+=($!)
-        wait_for "snap-$s.der"
+        wait_for "snap-$s.der" "server-$s.log"
         bot_args[s]="--snapshot $listen:$((4440 + s)) --cert snap-$s.der"
     done
     ;;
@@ -189,8 +201,16 @@ for ((s = 0; s < k; s++)); do
     bots+=($!)
 done
 
+jq -n --arg broker "$broker" --arg servers "${servers[*]}" --arg bots "${bots[*]}" '
+    { broker: $broker, servers: $servers, bots: $bots }
+    | map_values(split(" ") | map(select(. != "") | tonumber))' >pids.json
+phase warmup
+
 # The bots measure from the end of their warmup; sample the servers' CPU at the same edges.
 sleep "$warmup"
+[[ -n $broker ]] && still_up "$broker" broker.log
+for ((s = 0; s < k; s++)); do still_up "${servers[s]}" "server-$s.log"; done
+phase measure
 t0=$(now)
 e0=$(energy_read)
 h0=$(host_busy_s)
@@ -200,6 +220,8 @@ s0=0
 for p in "${servers[@]}"; do s0=$(calc "$s0 + $(cpu_s "$p")"); done
 for p in "${bots[@]}"; do wait "$p"; done
 t1=$(now)
+[[ -n $broker ]] && still_up "$broker" broker.log
+for ((s = 0; s < k; s++)); do still_up "${servers[s]}" "server-$s.log"; done
 e1=$(energy_read)
 h1=$(host_busy_s)
 b1=0
@@ -207,12 +229,13 @@ b1=0
 s1=0
 for p in "${servers[@]}"; do s1=$(calc "$s1 + $(cpu_s "$p")"); done
 
+phase finish
 [[ -n $remote ]] && ssh "$remote" "rm -r $remote_dir"
 
 # Servers' 2 s reports (JSON lines) that fall entirely in the bots' measured window.
 { grep -h '^{' server-*.log || true; } | jq -s . >frames.json
 jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
-    --argjson window "$(calc "$t1 - $t0")" --slurpfile frames frames.json \
+    --argjson window "$(calc "$t1 - $t0")" --argjson t0 "$t0" --argjson t1 "$t1" --slurpfile frames frames.json \
     --arg game "${GAME_ARGS:-}" --arg snap "${SNAP_ARGS:-}" --arg vm "$vm" \
     --argjson host_busy "$(diff_or_null "$h0" "$h1")" --argjson host_j "$(energy_j "$e0" "$e1")" \
     --argjson idle_s "$idle" --argjson idle_j "$idle_j" --argjson idle_busy "$idle_busy" \
@@ -221,6 +244,8 @@ jq -s --arg cond "$cond" --argjson k "$k" --argjson n "$n" \
     def mean(f): (map(f) | add) / length;
     {
       condition: $cond, sessions: $k, players_per_session: $n, window_s: $window,
+      # When the CPU and energy counters were read.
+      window_unix_ms: [($t0 * 1000 | floor), ($t1 * 1000 | floor)],
       game_args: $game, snap_args: $snap, broker_vm: $vm,
       cpu_s: { broker: $broker, servers: $servers, total: ($broker + $servers) },
       cores: (($broker + $servers) / $window),

@@ -1,0 +1,59 @@
+# Settings of a campaign (arena/campaign.py). Every key is optional: these are the defaults,
+# except [pin], [clients] and [vm], filled in for the testbed (Ryzen 7 3700X, 8 cores, SMT off).
+
+sets = ["sweep", "sessions", "scale", "io", "vm", "bytes"]    # or ["gate"]
+reps = 10
+seed = 1            # the order of the runs
+
+# Seconds.
+idle = 10           # idle host, measured before each run and subtracted from its energy
+warmup = 5
+duration = 20
+cooldown = 3
+
+# A run is killed when it takes margin_s longer than expected, or a game server is silent for
+# stall_s, and tried again up to `retries` times.
+retries = 2
+max_failures_in_a_row = 5
+stall_s = 30
+margin_s = 60
+
+sample_s = 1.0
+game = "--npcs 200 --state-bytes 64"
+batch_send = true   # both sides; the io and vm sets vary it themselves
+worker_threads = 1  # broker
+io_threads = 1      # broker, and each snapshot server
+
+# CPU lists. The snapshot servers get as many cores as the broker and its game servers together.
+# Leave cores 0-1 to the system.
+[pin]
+broker = "2-3"
+servers = "4"
+snapshot = "2-4"
+bots = "5-7"        # ignored with clients on another machine
+
+# Clients on a second machine: listen is this machine's address on the link between them. SSH
+# must work without a password. Without it, host CPU and energy include the bots.
+[clients]
+listen = "127.0.0.1"
+#listen = "10.0.0.1"
+#ssh = "clients"
+#bin = "/opt/arena-bots"
+
+[vm]
+tap = "tap0"        # see unikernel/README.md
+addr = "10.0.5.3/24"
+gw = "10.0.5.1"
+smp = 2             # virtual cores: one worker, one I/O thread
+
+# Per set: reps, warmup, duration, idle, and the values it varies.
+[set.sweep]
+sessions = [1, 4, 8]
+props = [0, 256, 1024, 2048, 4096]
+
+[set.sessions]
+sessions = [1, 2, 4, 8, 16]
+duration = 60
+
+[set.scale]
+players = [50, 100, 200, 400]

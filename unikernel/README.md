@@ -33,13 +33,20 @@ work there, never measure.
 Both VMs get the same virtual hardware (`boot.sh`). On the x86 Linux testbed, once:
 
 ```sh
-sudo apt install gcc make flex bison bc libelf-dev xz-utils clang qemu-system-x86 jq
+sudo apt install gcc make pkg-config flex bison bc libelf-dev xz-utils clang qemu-system-x86 jq
 ./setup.sh && ./build.sh broker && ./build.sh broker linux && ./linux.sh
 
 # A network device for the VM, handled by the host kernel (until reboot).
 sudo ip tuntap add tap0 mode tap user "$USER" vnet_hdr
 sudo ip addr add 10.0.5.1/24 dev tap0 && sudo ip link set tap0 up
 ls -l /dev/kvm /dev/vhost-net    # your user needs write access to both
+```
+
+With the clients on a second machine, let it reach the VM through this one (10.0.0.1 here):
+
+```sh
+sudo sysctl net.ipv4.ip_forward=1                     # on the testbed
+sudo ip route add 10.0.5.0/24 via 10.0.0.1            # on the client machine
 ```
 
 Then, from the repository root:
